@@ -2,6 +2,14 @@
 
 
 
+## 1.17.0 — 2026-12-06
+
+- Configurable initial card count on Home (setting 「最初に表示するカード件数」): default raised from 24 to 40, selectable among 24 / 40 / 60 / 80 / 100.
+- Lighter startup with idle search warmup: startup stays zero-work; after a 5 s delay, all platforms prewarm lightweight metadata in small slices (`searchFoldTable()`, incremental `searchableNotes` title/alias cache, backlinks, and chunked PageRank). After 10 s on desktop only (`!Platform.isMobile`), gently warms Obsidian's own bounded `cachedRead` cache (16 files per slice, paused while hidden or searching) without PalmWiki Home storing any note text, so the first body search matches subsequent searches.
+- Faster cold body search on desktop: increased body-search concurrency to 12 workers on desktop while keeping 4 on mobile.
+- Lower idle overhead and cleaner CSS: `CardPopover` detaches its `document` listeners when no Home views are open and short-circuits when idle; replaced `:has()` header selectors with `.view-header.palmwiki-has-nav` and added `contain: layout style` to `.palmwiki-lite-card`.
+- Checked with 112 automated tests (`npm test`).
+
 ## 1.16.1 — 2026-12-06
 
 - Smoother Home scrolling: when `IntersectionObserver` is available, scrolling no longer calls `getBoundingClientRect()` on every card or re-checks `firstImage()` on already-visible cards. Long-press scroll cancellation now uses one shared handler instead of one scroll listener per card.

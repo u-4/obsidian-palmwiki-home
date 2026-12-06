@@ -116,7 +116,7 @@ function load() {
     activeWindow: { open: url => urls.push(url) },
   };
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  vm.runInNewContext(source + '\nmodule.exports.testing = { attachmentNames, embedsMayUse, restoredScrollTop, searchFoldTable, searchPretest, narrowsQuery, scopeAffected, linkGraphSize, ranksFresh, quotePrefix, quoteEdits, videoEmbedUrl, isTweetUrl, emptyLineAt, pageTitle, titledLink, pageCharset, fetchPageTitle, matchRanges, setHighlighted, linkTier, linkRanks, bodySnippet, BodySearch, safeHomePath, excerpt, cardWindow, firstImage, PreviewStore, snapshotKey, LiteCards, defaultBase, scopeKind, listScopes, scopeMembers, ScopePicker, normalizeSearch, matchNotes, searchableNotes, complementWords, UnifiedSearch, hoverOpenDelay, cardsBelowPreview, FileView, WorkspaceLeaf };', context);
+  vm.runInNewContext(source + '\nmodule.exports.testing = { attachmentNames, embedsMayUse, restoredScrollTop, searchFoldTable, searchPretest, narrowsQuery, scopeAffected, linkGraphSize, ranksFresh, quotePrefix, quoteEdits, videoEmbedUrl, isTweetUrl, emptyLineAt, pageTitle, titledLink, pageCharset, fetchPageTitle, matchRanges, setHighlighted, linkTier, linkRanks, createLinkRanksStepper, normalizeInitialCards, bodySnippet, BodySearch, safeHomePath, excerpt, cardWindow, firstImage, PreviewStore, snapshotKey, LiteCards, defaultBase, scopeKind, listScopes, scopeMembers, ScopePicker, normalizeSearch, matchNotes, searchableNotes, complementWords, UnifiedSearch, hoverOpenDelay, cardsBelowPreview, FileView, WorkspaceLeaf };', context);
   const Main = context.module.exports;
   return { Main, ...Main.testing, doc, clock, notices, modals, urls, rendered, platform };
 }
@@ -251,27 +251,27 @@ test('a switcher command pointing back at this plugin does not recurse', async (
   const f = await fixture(); f.app.commands.listCommands = () => [{ id: 'palmwiki-home:focus-search' }]; f.plugin.settings.switchCommand = 'palmwiki-home:focus-search';
   f.plugin.runExternal('switchCommand'); assert.equal(f.calls.commands.length, 0); assert.ok(f.notices.length); f.stop();
 });
-test('initial DOM is 24, first frame reads nothing, pending body reads are capped at two', async () => {
+test('initial DOM is 40 by default, first frame reads nothing, pending body reads are capped at two', async () => {
   const f = await fixture(10000); const waiters = []; f.app.vault.cachedRead = file => { f.calls.reads.push(file.path); return new Promise(r => waiters.push(r)); };
-  f.refresh(); assert.equal(f.view.cards.size, 24); assert.equal(f.calls.reads.length, 0);
+  f.refresh(); assert.equal(f.view.cards.size, 40); assert.equal(f.calls.reads.length, 0);
   await f.pump(); assert.equal(f.calls.reads.length, 2); f.stop(); waiters.forEach(r => r('late')); await settle(); assert.equal(f.calls.reads.length, 2);
 });
 test('scrolling near bottom adds 24 once per frame without replacing old cards', async () => {
   const f = await fixture(10000); f.refresh(); const old = f.view.cards.get('0.md');
   f.parent.scrollTop = 1600; f.parent.emit('scroll'); f.parent.scrollTop = 1601; f.parent.emit('scroll'); f.doc.flush();
-  assert.equal(f.view.cards.size, 48); assert.equal(f.view.cards.get('0.md'), old); f.stop();
+  assert.equal(f.view.cards.size, 64); assert.equal(f.view.cards.get('0.md'), old); f.stop();
 });
 test('no automatic fill on initial viewport; upwards scroll does not add cards', async () => {
-  const f = await fixture(200); f.refresh(); f.parent.scrollHeight = 400; f.doc.flush(); assert.equal(f.view.cards.size, 24);
-  f.view.lastScrollTop = 100; f.parent.scrollTop = 50; f.parent.emit('scroll'); f.doc.flush(); assert.equal(f.view.cards.size, 24); f.stop();
+  const f = await fixture(200); f.refresh(); f.parent.scrollHeight = 400; f.doc.flush(); assert.equal(f.view.cards.size, 40);
+  f.view.lastScrollTop = 100; f.parent.scrollTop = 50; f.parent.emit('scroll'); f.doc.flush(); assert.equal(f.view.cards.size, 40); f.stop();
 });
 test('more button works and hard cap is 300 despite repeated requests', async () => {
   const f = await fixture(10000); f.refresh(); for (let i = 0; i < 40; i++) { f.view.more.emit('click'); f.doc.flush(); }
   assert.equal(f.view.cards.size, 300); assert.equal(f.view.limit, 300); assert.equal(f.view.more.hidden, true);
-  assert.match(f.view.endText.textContent, /300/); f.view.goFirst(); assert.equal(f.view.cards.size, 24); assert.equal(f.parent.scrollTop, 0); f.stop();
+  assert.match(f.view.endText.textContent, /300/); f.view.goFirst(); assert.equal(f.view.cards.size, 40); assert.equal(f.parent.scrollTop, 0); f.stop();
 });
 test('partial final batch and empty results have correct counts', async () => {
-  const f = await fixture(25); f.refresh(); f.view.requestMore(); f.doc.flush(); assert.equal(f.view.cards.size, 25); assert.ok(f.view.more.hidden);
+  const f = await fixture(45); f.refresh(); f.view.requestMore(); f.doc.flush(); assert.equal(f.view.cards.size, 45); assert.ok(f.view.more.hidden);
   f.view.data = { groupedData: [] }; f.refresh(); assert.equal(f.view.cards.size, 0); assert.equal(f.view.status.textContent, 'ノートはありません'); f.stop();
 });
 test('only visible cards queue content without IntersectionObserver', async () => {
@@ -460,7 +460,7 @@ test('scoped home filters before the 300 cap, puts the Project note first and ke
   assert.deepEqual(paths, [v.project.path, v.daily.path, v.linked.path]);
   assert.equal(f.view.status.textContent, '3 / 3件');
   f.plugin.setScope(null); f.doc.flush();
-  assert.equal(f.view.total, 404); assert.equal(f.view.grid.children.length, 24);
+  assert.equal(f.view.total, 404); assert.equal(f.view.grid.children.length, 40);
   f.stop();
 });
 test('choosing in the picker scopes the home; すべて clears it; scope bar shows state', async () => {
@@ -1265,7 +1265,7 @@ test('with a Project chosen, the unified search offers この中を検索, which
 
 test('the list position comes back when the Home view is built again; the Home button goes to the top', async () => {
   const f = await fixture(10000); f.refresh();
-  f.parent.scrollTop = 1600; f.parent.emit('scroll'); f.doc.flush(); assert.equal(f.view.limit, 48);
+  f.parent.scrollTop = 1600; f.parent.emit('scroll'); f.doc.flush(); assert.equal(f.view.limit, 64);
   for (const card of f.view.cards.values()) card.el.rect = { top: -400, bottom: -200 };
   f.view.cards.get('30.md').el.rect = { top: -150, bottom: 50 };
   f.clock.tick(150); // the position is noted once scrolling stops
@@ -1274,7 +1274,7 @@ test('the list position comes back when the Home view is built again; the Home b
   const build = () => { const parent = f.doc.createElement('div'); parent.rect.bottom = 600; f.leaf.view.containerEl.append(parent);
     const view = new f.LiteCards({ app: f.app }, parent, f.plugin); view.data = f.data; view.onDataUpdated(); f.doc.flush(); return { view, parent }; };
   let next = build();
-  assert.equal(next.view.limit, 48); assert.equal(next.parent.scrollTop, 150); // card 30 is back 150 px above the top
+  assert.equal(next.view.limit, 64); assert.equal(next.parent.scrollTop, 150); // card 30 is back 150 px above the top
   // Without that card (the list changed), the old scroll position.
   next.parent.scrollTop = 1600; next.parent.emit('scroll'); f.clock.tick(150); next.view.unload();
   const position = f.plugin.homePositions.get(f.leaf); position.path = 'gone.md';
@@ -1361,5 +1361,94 @@ test('backlinks cache reflects link updates after onLinksResolved', async () => 
   f.plugin.linkChanges.add('c.md');
   f.plugin.onLinksResolved();
   assert.deepEqual([...f.plugin.backlinks().get('b.md')].sort(), ['a.md', 'c.md']);
+  f.stop();
+});
+
+test('initial cards setting defaults to 40, clamps bounds, and controls initial card count and goFirst', async () => {
+  const h = load();
+  assert.equal(h.normalizeInitialCards(undefined), 40);
+  assert.equal(h.normalizeInitialCards(5), 12);
+  assert.equal(h.normalizeInitialCards(999), 300);
+  assert.equal(h.normalizeInitialCards(60), 60);
+  const a = appDouble(h.doc, 120);
+  a.app.saved = { initialCards: 60 };
+  const plugin = new h.Main(a.app);
+  await plugin.onload();
+  assert.equal(plugin.initialCards(), 60);
+  const parent = h.doc.createElement('div');
+  parent.rect.bottom = 600;
+  const view = new h.LiteCards({ app: a.app }, parent, plugin);
+  view.data = a.data;
+  view.onDataUpdated();
+  h.doc.flush();
+  assert.equal(view.cards.size, 60);
+  view.requestMore();
+  h.doc.flush();
+  assert.equal(view.cards.size, 84);
+  view.goFirst();
+  assert.equal(view.cards.size, 60);
+  view.unload();
+  plugin.onunload();
+});
+
+test('idle warmup prepares metadata on all platforms and cachedRead only on desktop, pausing during body search', async () => {
+  // Desktop: warms fold table, notes cache, backlinks, link ranks, and cachedRead after idle delay
+  const f = await fixture(5);
+  f.app.metadataCache.resolvedLinks = { '0.md': { '1.md': 1 }, '1.md': {} };
+  assert.equal(f.calls.reads.length, 0);
+  assert.equal(f.plugin.noteSearchCache, null);
+  assert.equal(f.plugin.rankCache, null);
+  // Advance past startup delay (5000ms) and step through fold + notes + rank warmup
+  f.clock.tick(5000);
+  for (let i = 0; i < 40; i++) f.clock.tick(50);
+  assert.ok(f.searchFoldTable());
+  assert.ok(f.plugin.noteSearchCache);
+  assert.ok(f.plugin.backlinksCache);
+  assert.ok(f.plugin.rankCache);
+  assert.equal(f.calls.reads.length, 0, 'cachedRead warmup has not started yet');
+  // Advance past read warmup delay (10000ms) on desktop
+  f.clock.tick(10000);
+  await settle();
+  assert.equal(f.calls.reads.length, 5, 'desktop warms cachedRead for small files during idle');
+  f.stop();
+
+  // Mobile: warms metadata, NEVER calls cachedRead in background
+  const hm = load();
+  hm.platform.isMobile = true;
+  const am = appDouble(hm.doc, 5);
+  am.app.metadataCache.resolvedLinks = { '0.md': { '1.md': 1 }, '1.md': {} };
+  const pm = new hm.Main(am.app);
+  await pm.onload();
+  hm.clock.tick(5000);
+  for (let i = 0; i < 40; i++) hm.clock.tick(50);
+  assert.ok(pm.noteSearchCache);
+  assert.ok(pm.rankCache);
+  hm.clock.tick(15000);
+  await settle();
+  assert.equal(am.calls.reads.length, 0, 'mobile must never run background cachedRead warmup');
+  pm.onunload();
+});
+
+test('chunked linkRanks stepper produces exact same ranks as synchronous linkRanks', () => {
+  const { linkRanks, createLinkRanksStepper } = load();
+  const resolved = { 'a.md': { 'b.md': 1, 'c.md': 1 }, 'b.md': { 'c.md': 1 }, 'c.md': { 'a.md': 1 } };
+  const unresolved = { 'a.md': { 空ページ: 1 }, 'b.md': { 空ページ: 1 } };
+  const sync = linkRanks(resolved, unresolved);
+  const stepper = createLinkRanksStepper(resolved, unresolved);
+  let steps = 0;
+  while (!stepper.step(5)) steps++;
+  assert.ok(steps >= 5);
+  const chunked = stepper.result();
+  for (const [k, v] of sync) assert.equal(chunked.get(k), v);
+});
+
+test('CardPopover removes document listeners when all Home views close', async () => {
+  const f = await fixture(2);
+  f.refresh();
+  const card = f.view.grid.children[0];
+  card.emit('mouseover', { metaKey: true });
+  assert.equal(f.plugin.cardPopover.keyDoc, f.doc);
+  f.view.dispose();
+  assert.equal(f.plugin.cardPopover.keyDoc, null);
   f.stop();
 });

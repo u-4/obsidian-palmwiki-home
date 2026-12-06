@@ -20,10 +20,10 @@
 .palmwiki-lite-nav .palmwiki-lite-nav-home .palmwiki-lite-nav-label { font-weight: 600; white-space: nowrap; }
 .palmwiki-lite-nav.is-in-header.is-compact .palmwiki-lite-nav-label { display: none; }
 /* Keep the page title centred over the whole header: both sides get equal room. */
-body:not(.is-phone) .view-header:has(> .view-header-left > .palmwiki-lite-nav.is-in-header) > .view-header-left,
-body:not(.is-phone) .view-header:has(> .view-header-left > .palmwiki-lite-nav.is-in-header) > .view-actions { flex: 1 1 0; }
-body:not(.is-phone) .view-header:has(> .view-header-left > .palmwiki-lite-nav.is-in-header) > .view-actions { justify-content: flex-end; }
-body:not(.is-phone) .view-header:has(> .view-header-left > .palmwiki-lite-nav.is-in-header) > .view-header-title-container { flex: 0 1 auto; min-width: 0; }
+body:not(.is-phone) .view-header.palmwiki-has-nav > .view-header-left,
+body:not(.is-phone) .view-header.palmwiki-has-nav > .view-actions { flex: 1 1 0; }
+body:not(.is-phone) .view-header.palmwiki-has-nav > .view-actions { justify-content: flex-end; }
+body:not(.is-phone) .view-header.palmwiki-has-nav > .view-header-title-container { flex: 0 1 auto; min-width: 0; }
 /* Phone headers already handle the notch and floating navigation. Use their existing row,
    with touch-sized icons, and leave the sidebar/action groups at their natural widths. */
 .is-phone .palmwiki-lite-nav.is-in-header { flex: 0 0 auto; gap: 0; }
@@ -48,7 +48,7 @@ body:not(.is-phone) .view-header:has(> .view-header-left > .palmwiki-lite-nav.is
   display: flex; flex-direction: column; min-width: 0; height: var(--cosense-card-height, 220px);
   padding: var(--cosense-card-padding, 12px); border: 1px solid var(--cosense-card-border, var(--background-modifier-border)); border-radius: var(--cosense-card-radius, 8px);
   background: var(--cosense-card-bg, var(--background-primary)); text-decoration: none; color: var(--text-normal);
-  overflow: hidden; cursor: pointer; box-sizing: border-box;
+  overflow: hidden; cursor: pointer; box-sizing: border-box; contain: layout style;
 }
 .palmwiki-lite-card:hover { background: var(--cosense-card-hover-bg, var(--background-secondary)); }
 .palmwiki-lite-card:focus-visible, .palmwiki-lite-nav-button:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }

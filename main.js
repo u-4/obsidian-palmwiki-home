@@ -1,11 +1,13 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, TFile, BasesView, Keymap, setIcon, Modal, FuzzySuggestModal, SuggestModal, prepareFuzzySearch, normalizePath, MarkdownRenderer, Component, Scope, FileView, WorkspaceLeaf, getAllTags, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, TFile, BasesView, Keymap, setIcon, Modal, FuzzySuggestModal, SuggestModal, prepareFuzzySearch, normalizePath, MarkdownRenderer, Component, Scope, FileView, WorkspaceLeaf, getAllTags, requestUrl, Platform } = require('obsidian');
 
 const VIEW_TYPE = 'palmwiki-lite-cards';
 const HOVER_SOURCE = 'palmwiki-home';
 const HOVER_EDIT_SOURCE = 'palmwiki-home-edit'; // from the light card popup to Hover Editor
-const INITIAL_CARDS = 24;
+const INITIAL_CARDS = 40;
+const MIN_INITIAL_CARDS = 12;
+const INITIAL_CARDS_OPTIONS = Object.freeze([24, 40, 60, 80, 100]);
 const CARD_STEP = 24;
 const MAX_CARDS = 300;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -20,6 +22,7 @@ const DEFAULTS = Object.freeze({
   homePath: 'PalmWiki Home.base',
   switchCommand: '',
   showImages: true,
+  initialCards: INITIAL_CARDS, // cards shown first on Home before scrolling / 続きを表示
   homeLabel: '', // the Home button's text; empty shows the Vault's name
   homeIcon: 'home', // the Home button's icon (a Lucide name from HOME_ICONS)
   searchExcludeFolders: ['99_System'],
@@ -38,6 +41,25 @@ const MAX_WORD_SUGGESTIONS = 5;
 const MAX_FAVORITES = 100;
 const MAX_SCAN_BYTES = 2 * 1024 * 1024;
 const SCAN_WORKERS = 4;
+const SCAN_WORKERS_DESKTOP = 12;
+const WARMUP_START_MS = 5000; // wait after layout ready so startup stays light
+const WARMUP_STEP_MS = 32;
+const WARMUP_NOTES_BATCH = 500;
+const WARMUP_RANK_ROUNDS = 5;
+const WARMUP_READ_DELAY_MS = 10000; // desktop-only cachedRead prewarm starts well after launch
+const WARMUP_READ_BATCH = 16;
+const WARMUP_READ_PAUSE_MS = 60;
+const WARMUP_BUSY_PAUSE_MS = 500;
+
+function normalizeInitialCards(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return INITIAL_CARDS;
+  return Math.min(MAX_CARDS, Math.max(MIN_INITIAL_CARDS, Math.round(n)));
+}
+
+function scanWorkers() {
+  return Platform?.isMobile ? SCAN_WORKERS : SCAN_WORKERS_DESKTOP;
+}
 // Attachments arriving by sync are handled together, at most twice a second.
 const ATTACHMENT_BATCH_MS = 500;
 // After the links change, the link rank is worked out again only when it is this old, or when the
@@ -191,7 +213,7 @@ function cardWindow(data, limit, filter = null) {
     }
   }
   if (head) { files.unshift(head); if (files.length > MAX_CARDS) files.pop(); }
-  return { files, total, shown: files.slice(0, Math.min(MAX_CARDS, Math.max(INITIAL_CARDS, limit))) };
+  return { files, total, shown: files.slice(0, Math.min(MAX_CARDS, Math.max(1, limit))) };
 }
 
 function markdownFiles(data) {
@@ -418,15 +440,19 @@ function inFolders(path, folders) {
   return folders.some(folder => path === folder || path.startsWith(folder + '/'));
 }
 
-// Names of the notes the unified search can offer; built when the screen opens.
+function makeSearchNote(app, file) {
+  const frontmatter = app.metadataCache.getFileCache(file)?.frontmatter;
+  const aliases = [frontmatter?.aliases, frontmatter?.alias].flat().filter(alias => typeof alias === 'string' && alias.trim());
+  return { file, title: file.basename, titleKey: normalizeSearch(file.basename), aliases, aliasKeys: aliases.map(normalizeSearch) };
+}
+
+// Names of the notes the unified search can offer; cached and updated incrementally.
 function searchableNotes(app, excludeFolders) {
   const ignored = typeof app.metadataCache.isUserIgnored === 'function' ? p => app.metadataCache.isUserIgnored(p) : () => false;
   const notes = [];
   for (const file of app.vault.getMarkdownFiles()) {
     if (inFolders(file.path, excludeFolders) || ignored(file.path)) continue;
-    const frontmatter = app.metadataCache.getFileCache(file)?.frontmatter;
-    const aliases = [frontmatter?.aliases, frontmatter?.alias].flat().filter(alias => typeof alias === 'string' && alias.trim());
-    notes.push({ file, title: file.basename, titleKey: normalizeSearch(file.basename), aliases, aliasKeys: aliases.map(normalizeSearch) });
+    notes.push(makeSearchNote(app, file));
   }
   return notes;
 }
@@ -512,7 +538,7 @@ function matchNotes(notes, query, recentPaths = []) {
   return scored.slice(0, MAX_NOTE_SUGGESTIONS).map(item => item.note);
 }
 
-function linkRanks(resolvedLinks, unresolvedLinks = {}, { weakSources = () => false, iterations = 30, damping = 0.85 } = {}) {
+function createLinkRanksStepper(resolvedLinks, unresolvedLinks = {}, { weakSources = () => false, iterations = 30, damping = 0.85 } = {}) {
   // Notes that only receive links count too, whether or not Obsidian lists them with no links out.
   const index = new Map();
   const paths = [];
@@ -531,9 +557,8 @@ function linkRanks(resolvedLinks, unresolvedLinks = {}, { weakSources = () => fa
     const targets = Object.keys(links);
     for (let j = 0; j < targets.length; j++) addMd(targets[j]);
   }
-  const ranks = new Map();
   const noteCount = paths.length;
-  if (!noteCount) return ranks;
+  if (!noteCount) return { done: true, step() { return true; }, result() { return new Map(); } };
 
   const edgeFrom = [];
   const edgeTo = [];
@@ -598,26 +623,44 @@ function linkRanks(resolvedLinks, unresolvedLinks = {}, { weakSources = () => fa
   let rank = new Float64Array(n).fill(1 / n);
   let next = new Float64Array(n);
   const base = (1 - damping) / n;
-  for (let round = 0; round < iterations; round++) {
-    next.fill(base);
-    let pool = 0;
-    for (let i = 0; i < n; i++) {
-      const r = rank[i];
-      const pf = poolFactor[i];
-      if (pf) pool += r * pf;
-      const start = offsets[i];
-      const end = offsets[i + 1];
-      if (start < end) {
-        const share = r * factor[i];
-        for (let e = start; e < end; e++) next[targets[e]] += share;
+  let round = 0;
+
+  return {
+    get done() { return round >= iterations; },
+    step(maxRounds = iterations) {
+      const endRound = Math.min(iterations, round + maxRounds);
+      for (; round < endRound; round++) {
+        next.fill(base);
+        let pool = 0;
+        for (let i = 0; i < n; i++) {
+          const r = rank[i];
+          const pf = poolFactor[i];
+          if (pf) pool += r * pf;
+          const start = offsets[i];
+          const end = offsets[i + 1];
+          if (start < end) {
+            const share = r * factor[i];
+            for (let e = start; e < end; e++) next[targets[e]] += share;
+          }
+        }
+        const spread = damping * pool / n;
+        for (let i = 0; i < n; i++) next[i] += spread;
+        const swap = rank; rank = next; next = swap;
       }
-    }
-    const spread = damping * pool / n;
-    for (let i = 0; i < n; i++) next[i] += spread;
-    const swap = rank; rank = next; next = swap;
-  }
-  for (let i = 0; i < noteCount; i++) ranks.set(paths[i], rank[i]);
-  return ranks;
+      return round >= iterations;
+    },
+    result() {
+      const ranks = new Map();
+      for (let i = 0; i < noteCount; i++) ranks.set(paths[i], rank[i]);
+      return ranks;
+    },
+  };
+}
+
+function linkRanks(resolvedLinks, unresolvedLinks = {}, opts = {}) {
+  const stepper = createLinkRanksStepper(resolvedLinks, unresolvedLinks, opts);
+  stepper.step();
+  return stepper.result();
 }
 
 // How strongly a note links to the search words, from the links Obsidian already keeps (no text read):
@@ -989,6 +1032,7 @@ class PalmWikiHome extends Plugin {
       if (typeof saved.switchCommand === 'string' && saved.switchCommand.length < 512) this.settings.switchCommand = saved.switchCommand;
     }
     this.settings.showImages = saved?.showImages !== false;
+    this.settings.initialCards = normalizeInitialCards(saved?.initialCards);
     this.settings.homeLabel = typeof saved?.homeLabel === 'string' ? saved.homeLabel.slice(0, 80) : '';
     this.settings.homeIcon = HOME_ICONS[saved?.homeIcon] ? saved.homeIcon : 'home';
     this.settings.searchPreview = saved?.searchPreview !== false;
@@ -1010,6 +1054,13 @@ class PalmWikiHome extends Plugin {
     this.backlinksCache = null;
     this.rankCache = null; // { ranks, at, size }
     this.rankDirty = false;
+    this.noteSearchCache = null; // { map, excludedKey, sourceCount }
+    this.noteSearchList = null;
+    this.activeBodySearches = 0;
+    this.warmupTimer = null;
+    this.warmupReadTimer = null;
+    this.warmupState = null;
+    this.warmupReadState = null;
     this.linkChanges = new Set(); // notes changed since Obsidian last resolved the links
     this.attachmentChanges = new Set();
     this.attachmentTimer = null;
@@ -1059,12 +1110,15 @@ class PalmWikiHome extends Plugin {
       }
       this.registerEvent(this.app.metadataCache.on('changed', file => {
         this.linkChanges.add(file.path);
+        this.updateSearchNote(file);
         for (const view of this.cardViews) view.refreshImages(file.path);
       }));
       for (const name of ['create', 'modify', 'delete', 'rename']) {
         this.registerEvent(this.app.vault.on(name, (file, oldPath) => {
           if (!(file instanceof TFile)) return;
           if (file.extension === 'md') {
+            if (name === 'delete') this.deleteSearchNote(file.path);
+            else if (name === 'create' || name === 'rename') this.updateSearchNote(file, oldPath);
             if (name !== 'modify') { this.linkChanges.add(file.path); if (oldPath) this.linkChanges.add(oldPath); }
             return;
           }
@@ -1076,7 +1130,194 @@ class PalmWikiHome extends Plugin {
       this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.followRename(file, oldPath)));
       this.registerEvent(this.app.vault.on('delete', file => this.followDelete(file)));
       this.syncBars();
+      this.scheduleIdleWarmup();
     });
+  }
+
+  initialCards() {
+    return normalizeInitialCards(this.settings?.initialCards);
+  }
+
+  invalidateSearchCache() {
+    this.noteSearchCache = null;
+    this.noteSearchList = null;
+  }
+
+  updateSearchNote(file, oldPath) {
+    const cache = this.noteSearchCache;
+    if (!cache || !(file instanceof TFile) || file.extension !== 'md') return;
+    const hadOld = oldPath ? cache.map.delete(oldPath) : false;
+    const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' && this.app.metadataCache.isUserIgnored(file.path);
+    if (inFolders(file.path, this.settings.searchExcludeFolders) || ignored) {
+      cache.map.delete(file.path);
+      if (hadOld) cache.sourceCount--;
+    } else {
+      const existed = cache.map.has(file.path);
+      cache.map.set(file.path, makeSearchNote(this.app, file));
+      if (!hadOld && !existed) cache.sourceCount++;
+    }
+    this.noteSearchList = null;
+  }
+
+  deleteSearchNote(path) {
+    const cache = this.noteSearchCache;
+    if (!cache) return;
+    if (cache.map.delete(path)) {
+      cache.sourceCount = Math.max(0, cache.sourceCount - 1);
+      this.noteSearchList = null;
+    }
+  }
+
+  getSearchableNotes() {
+    const excluded = this.settings.searchExcludeFolders;
+    const excludedKey = JSON.stringify(excluded);
+    const mdFiles = this.app.vault.getMarkdownFiles();
+    if (this.noteSearchCache && this.noteSearchCache.excludedKey === excludedKey && this.noteSearchCache.sourceCount === mdFiles.length) {
+      if (!this.noteSearchList) this.noteSearchList = [...this.noteSearchCache.map.values()];
+      return this.noteSearchList;
+    }
+    const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' ? p => this.app.metadataCache.isUserIgnored(p) : () => false;
+    const map = new Map();
+    for (let i = 0; i < mdFiles.length; i++) {
+      const file = mdFiles[i];
+      if (inFolders(file.path, excluded) || ignored(file.path)) continue;
+      map.set(file.path, makeSearchNote(this.app, file));
+    }
+    this.noteSearchCache = { map, excludedKey, sourceCount: mdFiles.length };
+    this.noteSearchList = [...map.values()];
+    return this.noteSearchList;
+  }
+
+  // Starts well after startup so launching Obsidian stays light. All devices warm lightweight
+  // metadata (fold table, titles/aliases, backlinks, link ranks); desktop also gently warms
+  // Obsidian's own cachedRead cache during idle time without PalmWiki Home storing any note text.
+  scheduleIdleWarmup() {
+    if (this.disposed || this.warmupTimer !== null) return;
+    this.warmupTimer = setTimeout(() => {
+      this.warmupTimer = null;
+      if (this.disposed) return;
+      this.warmupState = { phase: 'fold', notesFiles: null, notesIdx: 0, notesMap: null, notesKey: '', ranker: null, rankSize: 0 };
+      this.runWarmupStep();
+    }, WARMUP_START_MS);
+  }
+
+  runWarmupStep() {
+    if (this.disposed || !this.warmupState) return;
+    if (this.activeBodySearches > 0 || (typeof document !== 'undefined' && document.hidden)) {
+      this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_BUSY_PAUSE_MS);
+      return;
+    }
+    const st = this.warmupState;
+    if (st.phase === 'fold') {
+      if (searchFoldTable()) { st.phase = 'notes'; }
+      this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_STEP_MS);
+      return;
+    }
+    if (st.phase === 'notes') {
+      const excluded = this.settings.searchExcludeFolders;
+      const excludedKey = JSON.stringify(excluded);
+      if (!st.notesFiles) {
+        if (this.noteSearchCache && this.noteSearchCache.excludedKey === excludedKey) {
+          st.phase = 'rank';
+          this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_STEP_MS);
+          return;
+        }
+        st.notesFiles = this.app.vault.getMarkdownFiles();
+        st.notesIdx = 0;
+        st.notesMap = new Map();
+        st.notesKey = excludedKey;
+      }
+      const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' ? p => this.app.metadataCache.isUserIgnored(p) : () => false;
+      const end = Math.min(st.notesFiles.length, st.notesIdx + WARMUP_NOTES_BATCH);
+      for (; st.notesIdx < end; st.notesIdx++) {
+        const file = st.notesFiles[st.notesIdx];
+        if (inFolders(file.path, excluded) || ignored(file.path)) continue;
+        st.notesMap.set(file.path, makeSearchNote(this.app, file));
+      }
+      if (st.notesIdx >= st.notesFiles.length) {
+        if (!this.noteSearchCache) {
+          this.noteSearchCache = { map: st.notesMap, excludedKey: st.notesKey, sourceCount: st.notesFiles.length };
+          this.noteSearchList = null;
+        }
+        st.notesFiles = null;
+        st.notesMap = null;
+        st.phase = 'rank';
+      }
+      this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_STEP_MS);
+      return;
+    }
+    if (st.phase === 'rank') {
+      if (!this.backlinksCache) this.backlinksCache = buildBacklinks(this.app.metadataCache.resolvedLinks);
+      const { resolvedLinks, unresolvedLinks } = this.app.metadataCache;
+      if (!st.ranker) {
+        const now = Date.now();
+        const size = this.rankCache && this.rankDirty ? linkGraphSize(resolvedLinks, unresolvedLinks) : this.rankCache?.size;
+        if (ranksFresh(this.rankCache, { dirty: this.rankDirty, now, size })) {
+          this.warmupState = null;
+          this.scheduleReadWarmup();
+          return;
+        }
+        const daily = this.settings.rankWeakDaily ? dailyFolder(this.app) : null;
+        st.rankSize = size ?? linkGraphSize(resolvedLinks, unresolvedLinks);
+        st.ranker = createLinkRanksStepper(resolvedLinks, unresolvedLinks, {
+          weakSources: path => !!daily && path.startsWith(daily),
+        });
+      }
+      const done = st.ranker.step(WARMUP_RANK_ROUNDS);
+      if (done) {
+        if (!this.rankCache || this.rankDirty) {
+          const ranks = st.ranker.result();
+          const down = this.settings.rankDownFolders;
+          if (down.length) for (const [path, rank] of ranks) if (inFolders(path, down)) ranks.set(path, rank / 10);
+          this.rankCache = { ranks, at: Date.now(), size: st.rankSize };
+          this.rankDirty = false;
+        }
+        this.warmupState = null;
+        this.scheduleReadWarmup();
+        return;
+      }
+      this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_STEP_MS);
+    }
+  }
+
+  // Desktop only: gently warms Obsidian's own bounded cachedRead cache so the first body search
+  // feels as fast as subsequent ones. Never runs on mobile, and never keeps note text in this plugin.
+  scheduleReadWarmup() {
+    if (this.disposed || Platform?.isMobile || this.warmupReadTimer !== null || this.warmupReadState) return;
+    this.warmupReadTimer = setTimeout(() => {
+      this.warmupReadTimer = null;
+      if (this.disposed || Platform?.isMobile) return;
+      const limit = Number.isFinite(this.app.vault.cacheLimit) && this.app.vault.cacheLimit > 0 ? this.app.vault.cacheLimit : 65536;
+      const files = searchableFiles(this.app, this.settings.searchExcludeFolders).filter(f => f.stat.size <= limit);
+      this.warmupReadState = { files, index: 0, running: false };
+      this.runReadWarmupStep();
+    }, WARMUP_READ_DELAY_MS);
+  }
+
+  runReadWarmupStep() {
+    const st = this.warmupReadState;
+    if (this.disposed || Platform?.isMobile || !st || st.running) return;
+    if (st.index >= st.files.length) { this.warmupReadState = null; return; }
+    if (this.activeBodySearches > 0 || (typeof document !== 'undefined' && document.hidden)) {
+      this.warmupReadTimer = setTimeout(() => { this.warmupReadTimer = null; this.runReadWarmupStep(); }, WARMUP_BUSY_PAUSE_MS);
+      return;
+    }
+    const batch = st.files.slice(st.index, st.index + WARMUP_READ_BATCH);
+    st.index += batch.length;
+    st.running = true;
+    void Promise.all(batch.map(file => Promise.resolve().then(() => this.app.vault.cachedRead(file)).catch(() => null))).then(() => {
+      st.running = false;
+      if (this.disposed || this.warmupReadState !== st) return;
+      if (st.index >= st.files.length) { this.warmupReadState = null; return; }
+      this.warmupReadTimer = setTimeout(() => { this.warmupReadTimer = null; this.runReadWarmupStep(); }, WARMUP_READ_PAUSE_MS);
+    });
+  }
+
+  cancelWarmup() {
+    if (this.warmupTimer !== null) { clearTimeout(this.warmupTimer); this.warmupTimer = null; }
+    if (this.warmupReadTimer !== null) { clearTimeout(this.warmupReadTimer); this.warmupReadTimer = null; }
+    this.warmupState = null;
+    this.warmupReadState = null;
   }
 
   setupPaste() {
@@ -1192,7 +1433,7 @@ class PalmWikiHome extends Plugin {
 
   // Rebuilds every bar, e.g. after the Home button's text or icon changed.
   refreshBars() {
-    for (const record of this.bars.values()) { record.observer?.disconnect(); record.resize?.disconnect(); record.bar.remove(); }
+    for (const record of this.bars.values()) { record.observer?.disconnect(); record.resize?.disconnect(); record.header?.classList?.remove('palmwiki-has-nav'); record.bar.remove(); }
     this.bars.clear();
     this.syncBars();
   }
@@ -1221,6 +1462,7 @@ class PalmWikiHome extends Plugin {
         && (slot ? previous.bar.previousElementSibling === slot : previous.bar.parentElement === root)) { previous.update?.(); return; }
       previous?.observer?.disconnect();
       previous?.resize?.disconnect();
+      previous?.header?.classList?.remove('palmwiki-has-nav');
       previous?.bar.remove();
       const doc = root.ownerDocument;
       const bar = doc.createElement('div');
@@ -1263,6 +1505,7 @@ class PalmWikiHome extends Plugin {
       // The page title stays centred over the whole header (CSS gives both sides equal room); when
       // the left side would not fit in its half beside the title, the Home button drops its text.
       const header = slot?.closest('.view-header');
+      header?.classList?.add('palmwiki-has-nav');
       const left = slot?.parentElement;
       const title = header?.querySelector(':scope > .view-header-title-container');
       let fullLeft = 0;
@@ -1276,11 +1519,11 @@ class PalmWikiHome extends Plugin {
       const resize = header && Resize ? new Resize(update) : null;
       resize?.observe(header);
       if (title) resize?.observe(title); // a new note's title
-      this.bars.set(leaf, { root, view: leaf.view, bar, observer, resize, slot, update });
+      this.bars.set(leaf, { root, view: leaf.view, bar, header, observer, resize, slot, update });
     });
     for (const [leaf, record] of this.bars) {
       if (!live.has(leaf)) {
-        record.observer?.disconnect(); record.resize?.disconnect(); record.bar.remove(); this.bars.delete(leaf);
+        record.observer?.disconnect(); record.resize?.disconnect(); record.header?.classList?.remove('palmwiki-has-nav'); record.bar.remove(); this.bars.delete(leaf);
       }
     }
   }
@@ -1500,15 +1743,18 @@ class PalmWikiHome extends Plugin {
 
   onunload() {
     this.disposed = true;
+    this.cancelWarmup();
     if (this.syncTimer !== null) clearTimeout(this.syncTimer);
     if (this.attachmentTimer !== null) clearTimeout(this.attachmentTimer);
-    for (const record of this.bars?.values() || []) { record.observer?.disconnect(); record.resize?.disconnect(); record.bar.remove(); }
+    for (const record of this.bars?.values() || []) { record.observer?.disconnect(); record.resize?.disconnect(); record.header?.classList?.remove('palmwiki-has-nav'); record.bar.remove(); }
     this.bars?.clear();
     for (const view of [...(this.cardViews || [])]) view.dispose();
     this.cardViews?.clear();
     this.previews?.dispose();
     this.cardPopover?.dispose();
     this.backlinksCache = null;
+    this.noteSearchCache = null;
+    this.noteSearchList = null;
   }
 }
 
@@ -1518,7 +1764,7 @@ class LiteCards extends BasesView {
     this.type = VIEW_TYPE;
     this.plugin = plugin;
     this.parent = parent;
-    this.limit = INITIAL_CARDS;
+    this.limit = plugin.initialCards();
     this.files = [];
     this.total = 0;
     this.cards = new Map();
@@ -1675,7 +1921,7 @@ class LiteCards extends BasesView {
   resetScope() {
     if (this.disposed) return;
     this.restoreChecked = true;
-    this.limit = INITIAL_CARDS;
+    this.limit = this.plugin.initialCards();
     this.parent.scrollTop = 0; this.lastScrollTop = 0;
     this.bodyQuery = '';
     this.scans = { mentions: null, body: null };
@@ -1761,7 +2007,7 @@ class LiteCards extends BasesView {
       const query = value.trim();
       if (this.disposed || query === this.bodyQuery) return;
       this.bodyQuery = query;
-      this.limit = INITIAL_CARDS;
+      this.limit = this.plugin.initialCards();
       this.refreshWindow();
     }, 300);
   }
@@ -1797,7 +2043,7 @@ class LiteCards extends BasesView {
     this.scopeBar.append(chips);
     const options = doc.createElement('div');
     options.className = 'palmwiki-scope-options';
-    const toggle = (key, value) => { this[key] = value; this.limit = INITIAL_CARDS; this.refreshWindow(); };
+    const toggle = (key, value) => { this[key] = value; this.limit = this.plugin.initialCards(); this.refreshWindow(); };
     if (dailyFolder(this.app)) options.append(checkbox(doc, '日誌を含む', this.includeDaily, value => toggle('includeDaily', value)));
     if (scope) {
       options.append(checkbox(doc, '同じ名前のタグが付いたノートも', this.includeTagged, value => toggle('includeTagged', value)));
@@ -1828,7 +2074,7 @@ class LiteCards extends BasesView {
   }
 
   goFirst() {
-    this.limit = INITIAL_CARDS;
+    this.limit = this.plugin.initialCards();
     this.restoreChecked = true;
     const leaf = this.ownerLeaf();
     if (leaf) this.plugin.homePositions.delete(leaf);
@@ -2160,6 +2406,7 @@ class LiteCards extends BasesView {
     this.cards.clear(); this.files = [];
     this.plugin.cardPopover?.forget(this);
     this.root.remove(); this.plugin.cardViews.delete(this);
+    if (!this.plugin.cardViews.size && !this.plugin.cardPopover?.stack.length) this.plugin.cardPopover?.unlisten();
   }
 }
 
@@ -2590,6 +2837,7 @@ class CardPopover {
     // highlighted line); those are skipped by the unchanged screen position, for opening and for
     // closing popups above alike. As in 2hop-links-plus (relatedPopover.tsx onPointerMove()).
     this.onMove = event => {
+      if (!this.hovered && !this.hoveredTarget && !this.stack.length) return;
       if (event.screenX === this.lastScreenX && event.screenY === this.lastScreenY) return;
       this.lastScreenX = event.screenX;
       this.lastScreenY = event.screenY;
@@ -2673,11 +2921,17 @@ class CardPopover {
 
   listen(doc) {
     if (this.keyDoc === doc) return;
-    this.keyDoc?.removeEventListener('keydown', this.onKey, true);
-    this.keyDoc?.removeEventListener('mousemove', this.onMove, true);
+    this.unlisten();
     this.keyDoc = doc;
     doc.addEventListener('keydown', this.onKey, true);
     doc.addEventListener('mousemove', this.onMove, { capture: true, passive: true });
+  }
+
+  unlisten() {
+    if (!this.keyDoc) return;
+    this.keyDoc.removeEventListener('keydown', this.onKey, true);
+    this.keyDoc.removeEventListener('mousemove', this.onMove, true);
+    this.keyDoc = null;
   }
 
   schedule(fn, delay) {
@@ -2915,9 +3169,7 @@ class CardPopover {
   dispose() {
     this.close();
     this.hovered = null;
-    this.keyDoc?.removeEventListener('keydown', this.onKey, true);
-    this.keyDoc?.removeEventListener('mousemove', this.onMove, true);
-    this.keyDoc = null;
+    this.unlisten();
   }
 }
 
@@ -2999,7 +3251,9 @@ class UnifiedSearch extends (SuggestModal || class {}) {
   }
 
   notes() {
-    if (!this.cache) this.cache = searchableNotes(this.app, this.plugin.settings.searchExcludeFolders);
+    if (!this.cache) this.cache = typeof this.plugin.getSearchableNotes === 'function'
+      ? this.plugin.getSearchableNotes()
+      : searchableNotes(this.app, this.plugin.settings.searchExcludeFolders);
     return this.cache;
   }
 
@@ -3130,12 +3384,23 @@ class BodySearch extends (SuggestModal || class {}) {
 
   onClose() {
     super.onClose?.();
-    if (this.scan) this.scan.live = false;
+    if (this.scan) {
+      if (this.scan.live && !this.scan.done) this.endScanCount(this.scan);
+      this.scan.live = false;
+    }
     for (const timer of [this.refreshTimer, this.startTimer]) if (timer !== null) clearTimeout(timer);
     this.refreshTimer = null;
     this.startTimer = null;
     this.pane?.dispose();
     this.pane = null;
+  }
+
+  endScanCount(scan) {
+    if (!scan?.counted) return;
+    scan.counted = false;
+    if (typeof this.plugin.activeBodySearches === 'number') {
+      this.plugin.activeBodySearches = Math.max(0, this.plugin.activeBodySearches - 1);
+    }
   }
 
   // With the status line selected (as when the list first appears), the preview shows the top hit.
@@ -3165,7 +3430,7 @@ class BodySearch extends (SuggestModal || class {}) {
   // read again, with notes changed since it started.
   start(query) {
     const previous = this.scan;
-    if (previous) previous.live = false;
+    if (previous) { this.endScanCount(previous); previous.live = false; }
     const terms = normalizeSearch(query).split(/\s+/).filter(Boolean);
     let files = this.files();
     let narrowed = false;
@@ -3175,9 +3440,13 @@ class BodySearch extends (SuggestModal || class {}) {
       narrowed = true;
     }
     const scan = { query, terms, hits: [], version: 0, sorted: null, sortedKey: '', checked: 0, total: files.length, narrowed,
-      done: !terms.length, live: true, started: Date.now(), ms: 0 };
+      done: !terms.length, live: true, counted: false, started: Date.now(), ms: 0 };
     this.scan = scan;
     if (scan.done) return;
+    if (typeof this.plugin.activeBodySearches === 'number') {
+      scan.counted = true;
+      this.plugin.activeBodySearches++;
+    }
     const ranks = this.plugin.settings.bodySearchOrder === 'rank' ? this.plugin.linkRanks() : new Map();
     // A note the raw-text test rules out cannot hold the words, so it is not normalized at all.
     let pretest = searchPretest(terms);
@@ -3204,7 +3473,8 @@ class BodySearch extends (SuggestModal || class {}) {
         if (scan.checked % 500 === 0) this.refreshSoon();
       }
     };
-    void Promise.all(Array.from({ length: SCAN_WORKERS }, worker)).then(() => {
+    void Promise.all(Array.from({ length: scanWorkers() }, worker)).then(() => {
+      this.endScanCount(scan);
       if (!scan.live) return;
       scan.done = true;
       scan.ms = Date.now() - scan.started;
@@ -3393,6 +3663,7 @@ class LiteSettings extends PluginSettingTab {
       .setDesc('統合検索の候補と本文検索の対象に入れないフォルダ（カンマ区切り）。Obsidian の「除外ファイル」も外します。')
       .addText(text => text.setValue(this.plugin.settings.searchExcludeFolders.join(', ')).onChange(async value => {
         this.plugin.settings.searchExcludeFolders = value.split(',').map(f => f.trim().replace(/\/+$/, '')).filter(Boolean).slice(0, 50);
+        this.plugin.invalidateSearchCache();
         try { await this.plugin.saveSettings(); } catch { new Notice('設定を保存できませんでした。'); }
       }));
     new Setting(containerEl).setName('検索画面にプレビューを表示')
@@ -3437,6 +3708,18 @@ class LiteSettings extends PluginSettingTab {
           this.plugin.settings.popupCardsPosition = ['below', 'auto'].includes(value) ? value : 'above';
           try { await this.plugin.saveSettings(); } catch { new Notice('設定を保存できませんでした。'); }
         }));
+    new Setting(containerEl).setName('最初に表示するカード件数')
+      .setDesc('Home を開いたときに最初に並べるカードの件数です（標準は40件）。下にスクロールすると続きを読み込みます。')
+      .addDropdown(dropdown => {
+        const current = this.plugin.initialCards();
+        const options = [...new Set([...INITIAL_CARDS_OPTIONS, current])].sort((a, b) => a - b);
+        for (const count of options) dropdown.addOption(String(count), count === INITIAL_CARDS ? `${count}件（標準）` : `${count}件`);
+        dropdown.setValue(String(current)).onChange(async value => {
+          this.plugin.settings.initialCards = normalizeInitialCards(value);
+          for (const view of this.plugin.cardViews) { view.limit = this.plugin.initialCards(); view.render(); }
+          try { await this.plugin.saveSettings(); } catch { new Notice('設定を保存できませんでした。'); }
+        });
+      });
     new Setting(containerEl).setName('カードに画像を表示')
       .setDesc('最初のローカルPNG・JPEG・WebP（2 MiB以下）のみ。表示付近で読み込みます。')
       .addToggle(toggle => toggle.setValue(this.plugin.settings.showImages).onChange(async value => {
