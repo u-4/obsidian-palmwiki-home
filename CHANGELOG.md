@@ -2,6 +2,15 @@
 
 
 
+## 1.16.1 — 2026-12-06
+
+- Smoother Home scrolling: when `IntersectionObserver` is available, scrolling no longer calls `getBoundingClientRect()` on every card or re-checks `firstImage()` on already-visible cards. Long-press scroll cancellation now uses one shared handler instead of one scroll listener per card.
+- Faster link-rank (PageRank) calculation: switched to flat typed-array adjacency (CSR) with two reused `Float64Array` buffers, producing identical ranks with lower CPU time and allocation overhead.
+- Faster body search and preview highlights: `searchFoldTable()` skips non-folding Unicode blocks (verified equal across `0..0x2ffff`), `searchPretest()` checks up to 8 most selective characters with plain `includes()` before regexes, and `matchRanges()` skips non-matching text nodes before per-character mapping.
+- Faster unified search and card hover popovers: `complementWords()` caches normalized Various Complements buckets in a `WeakMap`, `matchNotes()` avoids per-note array spread allocations, and `CardPopover.related()` and `scopeMembers()` use a lazy backlinks map cleared when links re-resolve.
+- Scoped Home background scans update only the status line when hit counts have not changed.
+- Checked with 108 automated tests (`npm test`) and interleaved A/B benchmarks on a 10,394-note synthetic vault; not yet tried in Obsidian on Mac, iPhone, or iPad.
+
 ## 1.16.0 — 2026-10-14
 
 - Lighter while Obsidian Sync brings in attachments: their events are handled together every 0.5 s, and only cards showing a changed file, or whose embeds name one, look for their first image again (before, every card did, for every file).

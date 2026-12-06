@@ -1293,3 +1293,73 @@ test('restored scroll position from the remembered card', () => {
   assert.equal(restoredScrollTop({ scrollTop: 0, anchorTop: NaN, offset: 10, fallback: 2000 }), 2000);
   assert.equal(restoredScrollTop({ scrollTop: 0, anchorTop: 0, offset: 500, fallback: 0 }), 0);
 });
+
+test('fold table covers every folding code point in Unicode 0..0x2ffff', () => {
+  const { searchFoldTable, normalizeSearch } = load();
+  const tbl = searchFoldTable({ now: true });
+  const expectedFold = new Map();
+  const expectedParts = new Map();
+  for (let cp = 0; cp <= 0x2ffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const ch = String.fromCodePoint(cp);
+    const parts = ch.normalize('NFKD');
+    if (parts === ch && ch.toLowerCase() === ch && !(cp >= 0x30a1 && cp <= 0x30f6)) continue;
+    const outs = new Set(normalizeSearch(ch));
+    for (const part of parts) for (const c of normalizeSearch(part)) outs.add(c);
+    outs.delete(ch);
+    for (const c of outs) { const list = expectedFold.get(c); if (list) list.push(ch); else expectedFold.set(c, [ch]); }
+    if (parts !== ch) {
+      for (const part of new Set(parts)) {
+        if (part === ch) continue;
+        const list = expectedParts.get(part); if (list) list.push(ch); else expectedParts.set(part, [ch]);
+      }
+    }
+  }
+  const toObj = map => Object.fromEntries([...map.entries()].map(([k, v]) => [k, [...v]]));
+  assert.deepEqual(toObj(tbl.fold), toObj(expectedFold));
+  assert.deepEqual(toObj(tbl.parts), toObj(expectedParts));
+});
+
+test('scroll with IntersectionObserver avoids per-card scroll listeners and full-card layout reads', async () => {
+  const env = load();
+  const { app, data } = appDouble(env.doc, 60);
+  env.doc.defaultView.IntersectionObserver = class {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  const plugin = new env.Main(app);
+  await plugin.onload();
+  const parent = env.doc.createElement('div');
+  parent.scrollHeight = 4000;
+  parent.clientHeight = 600;
+  const view = new env.LiteCards({ app }, parent, plugin);
+  view.data = data;
+  view.limit = 60;
+  view.refreshWindow();
+  env.doc.flush();
+  assert.equal(parent.listeners.get('scroll').size, 1, 'only one scroll listener on parent regardless of card count');
+  let rectReads = 0;
+  for (const card of view.cards.values()) {
+    const orig = card.el.getBoundingClientRect.bind(card.el);
+    card.el.getBoundingClientRect = () => { rectReads++; return orig(); };
+  }
+  parent.scrollTop = 100;
+  parent.emit('scroll');
+  env.doc.flush();
+  assert.equal(rectReads, 0, 'scrolling with IntersectionObserver does not measure every card');
+  view.dispose();
+  plugin.onunload();
+});
+
+test('backlinks cache reflects link updates after onLinksResolved', async () => {
+  const f = await fixture(0);
+  f.app.metadataCache.resolvedLinks = { 'a.md': { 'b.md': 1 }, 'b.md': {} };
+  assert.deepEqual([...f.plugin.backlinks().get('b.md')], ['a.md']);
+  f.app.metadataCache.resolvedLinks['c.md'] = { 'b.md': 1 };
+  f.plugin.linkChanges.add('c.md');
+  f.plugin.onLinksResolved();
+  assert.deepEqual([...f.plugin.backlinks().get('b.md')].sort(), ['a.md', 'c.md']);
+  f.stop();
+});

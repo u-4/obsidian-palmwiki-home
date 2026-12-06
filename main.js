@@ -231,7 +231,13 @@ function normalizeSearch(text) {
 // - parts: raw characters whose decomposition contains it (\uff9c and \u30f7 for \u30ef), for characters that
 //   normalization puts together from a base and a mark that follows (\uff9c\uff9e \u2192 \u30f7).
 // Until the lists are ready, every note gets the full test.
-const FOLD_LAST = 0x2ffff; // beyond this there are no characters that normalize to others
+// Unicode ranges that cover every code point whose NFKD, lower-case or katakana form folds
+// to another character, skipping large non-folding blocks (CJK ideographs, PUA, surrogates).
+const FOLD_RANGES = [
+  [0x0041, 0x24ff], [0x2a00, 0x33ff], [0xa640, 0xd7a3], [0xf900, 0xffff],
+  [0x10400, 0x11fff], [0x16100, 0x16fff], [0x1b100, 0x1b1ff],
+  [0x1cc00, 0x1efff], [0x1f100, 0x1f2ff], [0x1fb00, 0x1fbff], [0x2f800, 0x2fa1f],
+];
 const FOLD_STEP = 0x2000;
 let foldTable = null;
 let foldBuild = null;
@@ -262,19 +268,29 @@ function searchFoldTable({ now = false } = {}) {
   if (foldTable) return foldTable;
   if (now) {
     const table = newFoldTable();
-    addFoldSources(table, 0, FOLD_LAST + 1);
+    for (const [start, end] of FOLD_RANGES) addFoldSources(table, start, end + 1);
     foldTable = table; foldBuild = null;
     return foldTable;
   }
   if (!foldBuild) {
     const table = newFoldTable();
-    let cp = 0;
+    let rangeIdx = 0;
+    let cp = FOLD_RANGES[0][0];
     const step = () => {
       if (foldTable) return;
-      const end = Math.min(cp + FOLD_STEP, FOLD_LAST + 1);
-      addFoldSources(table, cp, end);
-      cp = end;
-      if (cp > FOLD_LAST) { foldTable = table; foldBuild = null; } else foldBuild = setTimeout(step, 0);
+      let budget = FOLD_STEP;
+      while (rangeIdx < FOLD_RANGES.length && budget > 0) {
+        const rangeEnd = FOLD_RANGES[rangeIdx][1] + 1;
+        const end = Math.min(cp + budget, rangeEnd);
+        addFoldSources(table, cp, end);
+        budget -= end - cp;
+        cp = end;
+        if (cp >= rangeEnd) {
+          rangeIdx++;
+          if (rangeIdx < FOLD_RANGES.length) cp = FOLD_RANGES[rangeIdx][0];
+        }
+      }
+      if (rangeIdx >= FOLD_RANGES.length) { foldTable = table; foldBuild = null; } else foldBuild = setTimeout(step, 0);
     };
     foldBuild = setTimeout(step, 0);
   }
@@ -297,24 +313,39 @@ function foldSources(table, ch) {
   return chars;
 }
 
-// For each normalized search word, the raw-text test of its most telling character, or null while
-// the lists are not ready. A word with no usable character (only marks) has no test. Final sigma
-// (\u03c2, from \u03a3 at a word's end) depends on context, so it is never used.
+// For normalized search words, raw-text tests for their most selective characters, or null while
+// the lists are not ready. Characters with a single raw source use plain string search (no RegExp).
+// Final sigma (\u03c2, from \u03a3 at a word's end) depends on context, so it is never used.
 function searchPretest(terms, table = searchFoldTable()) {
   if (!table) return null;
-  const tests = [];
+  const seen = new Set();
+  const candidates = [];
   for (const term of terms) {
-    let best = null;
-    for (const ch of new Set(term)) {
-      if (ch === '\u03c2' || /^\p{M}$/u.test(ch)) continue;
-      const chars = foldSources(table, ch);
-      if (!best || chars.size < best.size) best = chars;
+    for (const ch of term) {
+      if (seen.has(ch) || ch === '\u03c2' || /^\p{M}$/u.test(ch)) continue;
+      seen.add(ch);
+      candidates.push(foldSources(table, ch));
     }
-    if (!best) continue;
-    const cls = [...best].map(c => /[\\\]\[^-]/.test(c) ? '\\' + c : c).join('');
-    tests.push(new RegExp(`[${cls}]`, 'u'));
   }
-  return text => tests.every(re => re.test(text));
+  if (!candidates.length) return () => true;
+  candidates.sort((a, b) => a.size - b.size);
+  const limit = Math.min(candidates.length, 8);
+  const literals = [];
+  const regexes = [];
+  for (let i = 0; i < limit; i++) {
+    const chars = candidates[i];
+    if (chars.size === 1) {
+      literals.push(chars.values().next().value);
+    } else {
+      const cls = [...chars].map(c => /[\\\]\[^-]/.test(c) ? '\\' + c : c).join('');
+      regexes.push(new RegExp(`[${cls}]`, 'u'));
+    }
+  }
+  return text => {
+    for (let i = 0; i < literals.length; i++) if (!text.includes(literals[i])) return false;
+    for (let i = 0; i < regexes.length; i++) if (!regexes[i].test(text)) return false;
+    return true;
+  };
 }
 
 // Whether every note holding all the new words also holds all the earlier ones (each earlier word
@@ -326,13 +357,20 @@ function narrowsQuery(previous, terms) {
 // Where the search words are in a text, as ranges of the original text. Each character is normalized
 // on its own (as normalizeSearch does for the whole), so a range maps back to the text as written:
 // 「セイビ」 is found and marked for the word 「せいび」.
-function matchRanges(text, words) {
-  const terms = [...new Set(words.map(normalizeSearch).map(term => term.trim()).filter(Boolean))];
+function matchRanges(text, words, normalizedTerms = null) {
+  const terms = normalizedTerms || [...new Set(words.map(normalizeSearch).map(term => term.trim()).filter(Boolean))];
   if (!terms.length || !text) return [];
+  const raw = String(text);
+  const whole = normalizeSearch(raw);
+  let anyMatch = false;
+  for (let i = 0; i < terms.length; i++) {
+    if (whole.includes(terms[i])) { anyMatch = true; break; }
+  }
+  if (!anyMatch) return [];
   let key = '';
   const map = [];
   let at = 0;
-  const chars = [...String(text)];
+  const chars = [...raw];
   for (let c = 0; c < chars.length; c++) {
     // A voicing mark that follows (half-width ﾞﾟ or a combining one) is normalized with its kana: ﾋﾞ → び.
     let ch = chars[c];
@@ -402,23 +440,69 @@ function searchableFiles(app, excludeFolders) {
 // Like Another Quick Switcher's Recent search: every space-separated word must be in the
 // title or an alias; prefix matches first, then title over alias, recently opened, modified.
 // Only when nothing matches, fall back to Obsidian's fuzzy match (letters in order).
+function noteHasTerm(note, term) {
+  if (note.titleKey.includes(term)) return true;
+  const aliases = note.aliasKeys;
+  for (let i = 0; i < aliases.length; i++) if (aliases[i].includes(term)) return true;
+  return false;
+}
+
+function noteStartsWith(note, term) {
+  if (note.titleKey.startsWith(term)) return true;
+  const aliases = note.aliasKeys;
+  for (let i = 0; i < aliases.length; i++) if (aliases[i].startsWith(term)) return true;
+  return false;
+}
+
 function matchNotes(notes, query, recentPaths = []) {
   const terms = normalizeSearch(query).split(/\s+/).filter(Boolean);
   if (!terms.length) return [];
   const recent = new Map(recentPaths.map((path, index) => [path, index]));
-  const rank = note => recent.has(note.file.path) ? recent.get(note.file.path) : recentPaths.length;
+  const fallbackRank = recentPaths.length;
+  const firstTerm = terms[0];
   const scored = [];
-  for (const note of notes) {
-    const keys = [note.titleKey, ...note.aliasKeys];
-    if (!terms.every(term => keys.some(key => key.includes(term)))) continue;
-    scored.push({ note, order: [keys.some(key => key.startsWith(terms[0])) ? 0 : 1,
-      terms.every(term => note.titleKey.includes(term)) ? 0 : 1, rank(note), -note.file.stat.mtime] });
+  for (let n = 0; n < notes.length; n++) {
+    const note = notes[n];
+    let allMatch = true;
+    let titleMatch = true;
+    for (let t = 0; t < terms.length; t++) {
+      const term = terms[t];
+      if (!note.titleKey.includes(term)) {
+        titleMatch = false;
+        let foundInAlias = false;
+        const aliases = note.aliasKeys;
+        for (let a = 0; a < aliases.length; a++) {
+          if (aliases[a].includes(term)) { foundInAlias = true; break; }
+        }
+        if (!foundInAlias) { allMatch = false; break; }
+      }
+    }
+    if (!allMatch) continue;
+    const r = recent.get(note.file.path);
+    scored.push({
+      note,
+      order: [
+        noteStartsWith(note, firstTerm) ? 0 : 1,
+        titleMatch ? 0 : 1,
+        r !== undefined ? r : fallbackRank,
+        -note.file.stat.mtime,
+      ],
+    });
   }
   if (!scored.length && typeof prepareFuzzySearch === 'function') {
     const fuzzy = prepareFuzzySearch(terms.join(' '));
-    for (const note of notes) {
-      const best = Math.max(...[note.titleKey, ...note.aliasKeys].map(key => fuzzy(key)?.score ?? -Infinity));
-      if (best > -Infinity) scored.push({ note, order: [-best, rank(note), -note.file.stat.mtime] });
+    for (let n = 0; n < notes.length; n++) {
+      const note = notes[n];
+      let best = fuzzy(note.titleKey)?.score ?? -Infinity;
+      const aliases = note.aliasKeys;
+      for (let a = 0; a < aliases.length; a++) {
+        const s = fuzzy(aliases[a])?.score ?? -Infinity;
+        if (s > best) best = s;
+      }
+      if (best > -Infinity) {
+        const r = recent.get(note.file.path);
+        scored.push({ note, order: [-best, r !== undefined ? r : fallbackRank, -note.file.stat.mtime] });
+      }
     }
   }
   scored.sort((a, b) => {
@@ -428,51 +512,111 @@ function matchNotes(notes, query, recentPaths = []) {
   return scored.slice(0, MAX_NOTE_SUGGESTIONS).map(item => item.note);
 }
 
-// Link rank (PageRank) of every note from Obsidian's links, as Cosense orders pages: a note ranks
-// higher when more notes, and more highly ranked notes, link to it. No index of note text is built;
-// this uses only the links Obsidian already keeps (a few dozen ms per vault).
-// - Links to pages that do not exist ([[語]] with no note, common in notes from Cosense) count too:
-//   such an empty page passes its rank back to the notes that link to it, so notes sharing a [[語]]
-//   are connected, as in Cosense.
-// - weakSources(path) → true for notes whose links should count for less (daily notes link to
-//   everything they mention); they pass on only a quarter of their rank through links.
 function linkRanks(resolvedLinks, unresolvedLinks = {}, { weakSources = () => false, iterations = 30, damping = 0.85 } = {}) {
   // Notes that only receive links count too, whether or not Obsidian lists them with no links out.
-  const seen = new Set();
-  for (const [from, links] of Object.entries(resolvedLinks || {})) { seen.add(from); for (const to of Object.keys(links || {})) seen.add(to); }
-  const paths = [...seen].filter(path => path.endsWith('.md'));
-  const index = new Map(paths.map((path, i) => [path, i]));
+  const index = new Map();
+  const paths = [];
+  const addMd = path => {
+    if (!path.endsWith('.md') || index.has(path)) return;
+    index.set(path, paths.length);
+    paths.push(path);
+  };
+  const resolved = resolvedLinks || {};
+  const resolvedKeys = Object.keys(resolved);
+  for (let i = 0; i < resolvedKeys.length; i++) {
+    const from = resolvedKeys[i];
+    addMd(from);
+    const links = resolved[from];
+    if (!links) continue;
+    const targets = Object.keys(links);
+    for (let j = 0; j < targets.length; j++) addMd(targets[j]);
+  }
   const ranks = new Map();
-  if (!paths.length) return ranks;
-  const out = paths.map(path => Object.keys(resolvedLinks?.[path] || {}).filter(to => to !== path && index.has(to)).map(to => index.get(to)));
-  // Empty pages become extra nodes after the notes; each links back to the notes that link to it.
+  const noteCount = paths.length;
+  if (!noteCount) return ranks;
+
+  const edgeFrom = [];
+  const edgeTo = [];
+  const unresolved = unresolvedLinks || {};
   const empty = new Map();
-  paths.forEach((path, i) => {
-    for (const name of Object.keys(unresolvedLinks?.[path] || {})) {
-      if (!empty.has(name)) { empty.set(name, paths.length + empty.size); out.push([]); }
-      const node = empty.get(name);
-      out[i].push(node);
-      out[node].push(i);
+
+  for (let i = 0; i < noteCount; i++) {
+    const path = paths[i];
+    const links = resolved[path];
+    if (links) {
+      const targets = Object.keys(links);
+      for (let j = 0; j < targets.length; j++) {
+        const to = targets[j];
+        if (to === path) continue;
+        const idx = index.get(to);
+        if (idx !== undefined) {
+          edgeFrom.push(i);
+          edgeTo.push(idx);
+        }
+      }
     }
-  });
-  const n = out.length;
-  const keep = paths.map(path => weakSources(path) ? 0.25 : 1);
+    const unres = unresolved[path];
+    if (unres) {
+      const names = Object.keys(unres);
+      for (let j = 0; j < names.length; j++) {
+        const name = names[j];
+        let node = empty.get(name);
+        if (node === undefined) {
+          node = noteCount + empty.size;
+          empty.set(name, node);
+        }
+        edgeFrom.push(i, node);
+        edgeTo.push(node, i);
+      }
+    }
+  }
+
+  const n = noteCount + empty.size;
+  const deg = new Int32Array(n);
+  const edgeCount = edgeFrom.length;
+  for (let e = 0; e < edgeCount; e++) deg[edgeFrom[e]]++;
+
+  const offsets = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) offsets[i + 1] = offsets[i] + deg[i];
+  const targets = new Int32Array(edgeCount);
+  const cursor = offsets.slice(0, n);
+  for (let e = 0; e < edgeCount; e++) targets[cursor[edgeFrom[e]]++] = edgeTo[e];
+
+  const factor = new Float64Array(n);
+  const poolFactor = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const d = deg[i];
+    const passed = i < noteCount && weakSources(paths[i]) ? 0.25 : 1;
+    if (d === 0) {
+      poolFactor[i] = 1;
+    } else {
+      poolFactor[i] = 1 - passed;
+      factor[i] = damping * passed / d;
+    }
+  }
+
   let rank = new Float64Array(n).fill(1 / n);
+  let next = new Float64Array(n);
+  const base = (1 - damping) / n;
   for (let round = 0; round < iterations; round++) {
-    const next = new Float64Array(n).fill((1 - damping) / n);
+    next.fill(base);
     let pool = 0;
-    out.forEach((targets, i) => {
-      const passed = i < keep.length ? keep[i] : 1;
-      if (!targets.length) { pool += rank[i]; return; }
-      pool += rank[i] * (1 - passed);
-      const share = damping * rank[i] * passed / targets.length;
-      for (const j of targets) next[j] += share;
-    });
+    for (let i = 0; i < n; i++) {
+      const r = rank[i];
+      const pf = poolFactor[i];
+      if (pf) pool += r * pf;
+      const start = offsets[i];
+      const end = offsets[i + 1];
+      if (start < end) {
+        const share = r * factor[i];
+        for (let e = start; e < end; e++) next[targets[e]] += share;
+      }
+    }
     const spread = damping * pool / n;
     for (let i = 0; i < n; i++) next[i] += spread;
-    rank = next;
+    const swap = rank; rank = next; next = swap;
   }
-  paths.forEach((path, i) => ranks.set(path, rank[i]));
+  for (let i = 0; i < noteCount; i++) ranks.set(paths[i], rank[i]);
   return ranks;
 }
 
@@ -504,21 +648,42 @@ function bodySnippet(text, key, terms) {
 
 // Various Complements has no public API; its word index is read defensively and simply
 // yields nothing if the plugin, its vault/dictionary words, or this internal shape is absent.
+const complementBucketCache = new WeakMap();
+
+function normalizedBucket(bucket) {
+  let cached = complementBucketCache.get(bucket);
+  if (cached && cached.len === bucket.length) return cached.entries;
+  const entries = cached && cached.len < bucket.length ? cached.entries : [];
+  const start = entries.length;
+  for (let i = start; i < bucket.length; i++) {
+    const value = typeof bucket[i]?.value === 'string' ? bucket[i].value : '';
+    entries.push({ value, norm: value ? normalizeSearch(value) : '' });
+  }
+  cached = { len: bucket.length, entries };
+  complementBucketCache.set(bucket, cached);
+  return entries;
+}
+
 function complementWords(app, term) {
   try {
     const indexed = app.plugins?.plugins?.['various-complements']?.suggester?.indexedWords;
     const key = normalizeSearch(term);
     if (!indexed || !key) return [];
     const words = new Map();
+    const firstChars = [...new Set([term[0], term[0].toLowerCase(), term[0].toUpperCase()])];
     for (const kind of ['customDictionary', 'currentVault', 'currentFile']) {
       const buckets = indexed[kind];
       if (!buckets || typeof buckets !== 'object') continue;
-      for (const first of new Set([term[0], term[0].toLowerCase(), term[0].toUpperCase()])) {
-        for (const word of Array.isArray(buckets[first]) ? buckets[first] : []) {
-          const value = typeof word?.value === 'string' ? word.value : '';
-          const norm = normalizeSearch(value);
-          if (norm.length > key.length && norm.startsWith(key) && !words.has(norm)) words.set(norm, value);
-          if (words.size >= MAX_WORD_SUGGESTIONS) return [...words.values()];
+      for (let f = 0; f < firstChars.length; f++) {
+        const bucket = buckets[firstChars[f]];
+        if (!Array.isArray(bucket) || !bucket.length) continue;
+        const entries = normalizedBucket(bucket);
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (entry.norm.length > key.length && entry.norm.startsWith(key) && !words.has(entry.norm)) {
+            words.set(entry.norm, entry.value);
+            if (words.size >= MAX_WORD_SUGGESTIONS) return [...words.values()];
+          }
         }
       }
     }
@@ -561,11 +726,42 @@ function listScopes(app) {
 
 // Members of a Project/Area: its note plus every note linked to or from it
 // (body or frontmatter links, as resolved by Obsidian).
-function scopeMembers(app, scopePath) {
+function buildBacklinks(resolvedLinks) {
+  const map = new Map();
+  const resolved = resolvedLinks || {};
+  const sources = Object.keys(resolved);
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    const targets = resolved[source];
+    if (!targets) continue;
+    const keys = Object.keys(targets);
+    for (let j = 0; j < keys.length; j++) {
+      const target = keys[j];
+      let list = map.get(target);
+      if (!list) { list = []; map.set(target, list); }
+      list.push(source);
+    }
+  }
+  return map;
+}
+
+function scopeMembers(app, scopePath, backlinks = null) {
   const links = app.metadataCache.resolvedLinks || {};
   const members = new Set([scopePath]);
-  for (const target of Object.keys(links[scopePath] || {})) members.add(target);
-  for (const [source, targets] of Object.entries(links)) {
+  const direct = links[scopePath];
+  if (direct) {
+    const targets = Object.keys(direct);
+    for (let i = 0; i < targets.length; i++) members.add(targets[i]);
+  }
+  if (backlinks) {
+    const incoming = backlinks.get(scopePath);
+    if (incoming) for (let i = 0; i < incoming.length; i++) members.add(incoming[i]);
+    return members;
+  }
+  const sources = Object.keys(links);
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    const targets = links[source];
     if (targets && Object.prototype.hasOwnProperty.call(targets, scopePath)) members.add(source);
   }
   return members;
@@ -811,6 +1007,7 @@ class PalmWikiHome extends Plugin {
       : [];
     this.scope = null; // In memory only: Home and back navigation keep it; restart starts at すべて.
     this.scopeCache = null;
+    this.backlinksCache = null;
     this.rankCache = null; // { ranks, at, size }
     this.rankDirty = false;
     this.linkChanges = new Set(); // notes changed since Obsidian last resolved the links
@@ -1154,18 +1351,23 @@ class PalmWikiHome extends Plugin {
   onLinksResolved() {
     const changed = this.linkChanges;
     this.linkChanges = new Set();
-    if (changed.size) this.rankDirty = true;
+    if (changed.size) { this.rankDirty = true; this.backlinksCache = null; }
     if (this.disposed || !this.scope || !changed.size) return;
     if (this.scopeCache?.path === this.scope && !scopeAffected(this.app, this.scopeCache, changed)) return;
     this.scopeCache = null;
     for (const view of this.cardViews) view.onDataUpdated();
   }
 
+  backlinks() {
+    if (!this.backlinksCache) this.backlinksCache = buildBacklinks(this.app.metadataCache.resolvedLinks);
+    return this.backlinksCache;
+  }
+
   currentScope() {
     if (!this.scope) return null;
     if (this.scopeCache?.path !== this.scope) {
       const aliases = this.aliasesOf(this.scope);
-      this.scopeCache = { path: this.scope, members: scopeMembers(this.app, this.scope),
+      this.scopeCache = { path: this.scope, members: scopeMembers(this.app, this.scope, this.backlinks()),
         tagged: scopeTagged(this.app, this.scope, aliases), names: scopeTagNames(this.scope, aliases) };
     }
     return this.scopeCache;
@@ -1173,7 +1375,7 @@ class PalmWikiHome extends Plugin {
 
   // The notes of the chosen Project/Area for the body search: linked either way, or tagged with its name.
   scopePaths(path) {
-    const scope = this.scope === path ? this.currentScope() : { members: scopeMembers(this.app, path), tagged: scopeTagged(this.app, path, this.aliasesOf(path)) };
+    const scope = this.scope === path ? this.currentScope() : { members: scopeMembers(this.app, path, this.backlinks()), tagged: scopeTagged(this.app, path, this.aliasesOf(path)) };
     return new Set([...scope.members, ...scope.tagged]);
   }
 
@@ -1306,6 +1508,7 @@ class PalmWikiHome extends Plugin {
     this.cardViews?.clear();
     this.previews?.dispose();
     this.cardPopover?.dispose();
+    this.backlinksCache = null;
   }
 }
 
@@ -1332,6 +1535,7 @@ class LiteCards extends BasesView {
     this.restoreChecked = false; // the remembered list position is looked at once, with the first notes
     this.leaf = null;
     this.lastScrollTop = parent.scrollTop;
+    this.activePressCancel = null;
     this.hoverPopover = null; // Lets this view act as the hover parent for card previews.
     const doc = parent.ownerDocument;
     this.root = doc.createElement('div');
@@ -1365,11 +1569,12 @@ class LiteCards extends BasesView {
       }
     }, { root: parent, rootMargin: '160px' }) : null;
     this.registerDomEvent(parent, 'scroll', () => {
+      this.activePressCancel?.();
       this.plugin.cardPopover?.forget(this);
       const top = parent.scrollTop;
       const down = top > this.lastScrollTop;
       this.lastScrollTop = top;
-      this.scheduleViewport();
+      if (!this.observer || this.stale || this.imagesStale) this.scheduleViewport();
       this.schedulePosition();
       if (down && this.visible() && parent.scrollHeight - top - parent.clientHeight < 320) this.requestMore();
     }, { passive: true });
@@ -1446,12 +1651,16 @@ class LiteCards extends BasesView {
     if (top <= 0) { this.plugin.homePositions.delete(leaf); return; }
     const parentTop = this.parent.getBoundingClientRect().top;
     let anchor = null;
-    for (const file of this.files.slice(0, this.limit)) {
-      const card = this.cards.get(file.path);
-      if (card && card.el.getBoundingClientRect().bottom > parentTop) { anchor = card; break; }
+    let anchorTop = null;
+    const shownCount = Math.min(this.limit, this.files.length);
+    for (let i = 0; i < shownCount; i++) {
+      const card = this.cards.get(this.files[i].path);
+      if (!card) continue;
+      const rect = card.el.getBoundingClientRect();
+      if (rect.bottom > parentTop) { anchor = card; anchorTop = rect.top - parentTop; break; }
     }
     this.plugin.homePositions.set(leaf, { key: this.positionKey(), limit: this.limit, top,
-      path: anchor?.path || null, offset: anchor ? anchor.el.getBoundingClientRect().top - parentTop : null });
+      path: anchor?.path || null, offset: anchorTop });
   }
 
   restorePosition(saved) {
@@ -1520,6 +1729,7 @@ class LiteCards extends BasesView {
     this.scans[kind] = state;
     let next = 0;
     let painted = 0;
+    let paintedHits = 0;
     const live = () => !this.disposed && this.scans[kind] === state;
     const worker = async () => {
       while (next < files.length && live()) {
@@ -1530,7 +1740,11 @@ class LiteCards extends BasesView {
           } catch { /* unreadable notes are skipped */ }
         }
         state.checked++;
-        if (live() && state.checked - painted >= 250) { painted = state.checked; this.refreshWindow(); }
+        if (live() && state.checked - painted >= 250) {
+          painted = state.checked;
+          if (state.hits.size !== paintedHits) { paintedHits = state.hits.size; this.refreshWindow(); }
+          else this.updateStatus(Math.min(this.limit, this.files.length));
+        }
       }
     };
     void Promise.all(Array.from({ length: SCAN_WORKERS }, worker)).then(() => {
@@ -1639,9 +1853,15 @@ class LiteCards extends BasesView {
     const wanted = new Set(shown.map(file => file.path));
     // Remember one visible card so an update above it does not jump the viewport.
     const top = this.parent.getBoundingClientRect().top;
-    const anchor = this.parent.scrollTop > 0 ? [...this.cards.values()].find(card =>
-      wanted.has(card.path) && card.el.getBoundingClientRect().bottom > top) : null;
-    const anchorTop = anchor?.el.getBoundingClientRect().top;
+    let anchor = null;
+    let anchorTop = 0;
+    if (this.parent.scrollTop > 0) {
+      for (const card of this.cards.values()) {
+        if (!wanted.has(card.path)) continue;
+        const rect = card.el.getBoundingClientRect();
+        if (rect.bottom > top) { anchor = card; anchorTop = rect.top; break; }
+      }
+    }
     for (const [path, card] of this.cards) {
       if (!wanted.has(path)) this.removeCard(card);
     }
@@ -1666,16 +1886,7 @@ class LiteCards extends BasesView {
       this.parent.scrollTop += anchor.el.getBoundingClientRect().top - anchorTop;
       this.lastScrollTop = this.parent.scrollTop;
     }
-    const notes = [];
-    const scope = this.plugin.scope ? this.plugin.currentScope() : null;
-    const taggedOnly = scope && this.includeTagged ? [...scope.tagged].filter(path => !scope.members.has(path)).length : 0;
-    if (taggedOnly) notes.push('同じ名前のタグが付いたノートを含む');
-    const mentions = this.plugin.scope && this.includeMentions ? this.scans.mentions : null;
-    if (mentions) notes.push(mentions.done ? `名前を含むノート${mentions.hits.size}件を含む` : `名前を含むノートを検索中 ${mentions.checked} / ${mentions.total}`);
-    const body = this.plugin.scope && this.bodyQuery ? this.scans.body : null;
-    if (body) notes.push(body.done ? `本文に「${this.bodyQuery}」を含むもの` : `本文を検索中 ${body.checked} / ${body.total}`);
-    this.status.textContent = (this.total ? `${shown.length} / ${this.total}件` :
-      this.plugin.scope ? 'つながるノートはありません' : 'ノートはありません') + (notes.length ? `（${notes.join('、')}）` : '');
+    this.updateStatus(shown.length);
     this.more.hidden = shown.length >= this.files.length;
     this.more.textContent = `続きの${Math.min(CARD_STEP, this.files.length - shown.length)}件を表示`;
     this.footer.setAttribute('aria-label', shown.length >= MAX_CARDS && this.total > MAX_CARDS ?
@@ -1686,23 +1897,55 @@ class LiteCards extends BasesView {
     this.scheduleViewport();
   }
 
+  updateStatus(shownCount) {
+    const notes = [];
+    const scope = this.plugin.scope ? this.plugin.currentScope() : null;
+    let hasTaggedOnly = false;
+    if (scope && this.includeTagged) {
+      for (const path of scope.tagged) {
+        if (!scope.members.has(path)) { hasTaggedOnly = true; break; }
+      }
+    }
+    if (hasTaggedOnly) notes.push('同じ名前のタグが付いたノートを含む');
+    const mentions = this.plugin.scope && this.includeMentions ? this.scans.mentions : null;
+    if (mentions) notes.push(mentions.done ? `名前を含むノート${mentions.hits.size}件を含む` : `名前を含むノートを検索中 ${mentions.checked} / ${mentions.total}`);
+    const body = this.plugin.scope && this.bodyQuery ? this.scans.body : null;
+    if (body) notes.push(body.done ? `本文に「${this.bodyQuery}」を含むもの` : `本文を検索中 ${body.checked} / ${body.total}`);
+    this.status.textContent = (this.total ? `${shownCount} / ${this.total}件` :
+      this.plugin.scope ? 'つながるノートはありません' : 'ノートはありません') + (notes.length ? `（${notes.join('、')}）` : '');
+  }
+
   scheduleViewport() {
     if (this.disposed || this.viewportFrame !== null) return;
     this.viewportFrame = this.root.ownerDocument.defaultView.requestAnimationFrame(() => {
       this.viewportFrame = null;
       const visible = this.visible();
       if (visible && this.stale) { this.refreshWindow(); return; } // it schedules this again
+      const hadStaleImages = this.imagesStale;
       if (visible) this.imagesStale = false;
+      if (!visible) {
+        for (const card of this.cards.values()) this.setNear(card, false);
+        return;
+      }
+      if (this.observer) {
+        if (hadStaleImages) {
+          for (const card of this.cards.values()) if (card.near) this.updateImage(card);
+        }
+        return;
+      }
       const bounds = this.parent.getBoundingClientRect();
       for (const card of this.cards.values()) {
         const rect = card.el.getBoundingClientRect();
-        this.setNear(card, visible && rect.bottom >= bounds.top - 160 && rect.top <= bounds.bottom + 160);
+        const near = rect.bottom >= bounds.top - 160 && rect.top <= bounds.bottom + 160;
+        const wasNear = card.near;
+        this.setNear(card, near);
+        if (hadStaleImages && near && wasNear) this.updateImage(card);
       }
     });
   }
 
   setNear(card, near) {
-    if (this.disposed || this.cards.get(card.path) !== card) return;
+    if (this.disposed || this.cards.get(card.path) !== card || card.near === near) return;
     card.near = near;
     if (near) { this.queuePreview(card); this.updateImage(card); }
     else { this.imageQueue.delete(card.path); this.releaseImage(card); }
@@ -1723,7 +1966,10 @@ class LiteCards extends BasesView {
     preview.textContent = cached === undefined ? '…' : cached || '本文プレビューなし';
     el.append(title, media, preview);
     let press = null, pressTimer = null, suppressClick = false;
-    const cancelPress = () => { clearTimeout(pressTimer); pressTimer = null; press = null; };
+    const cancelPress = () => {
+      clearTimeout(pressTimer); pressTimer = null; press = null;
+      if (this.activePressCancel === cancelPress) this.activePressCancel = null;
+    };
     const touchInput = event => event.pointerType === 'touch' || event.pointerType === 'pen' ||
       !doc.defaultView?.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches;
     const open = event => {
@@ -1752,6 +1998,7 @@ class LiteCards extends BasesView {
       cancelPress(); suppressClick = false;
       if (this.disposed || !touchInput(event) || event.isPrimary === false || event.button > 0) return;
       press = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      this.activePressCancel = cancelPress;
       pressTimer = setTimeout(() => {
         cancelPress();
         if (this.disposed || !el.isConnected) return;
@@ -1770,8 +2017,7 @@ class LiteCards extends BasesView {
     });
     for (const type of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(type, cancelPress);
     el.addEventListener('contextmenu', event => { if (touchInput(event)) event.preventDefault(); });
-    this.parent.addEventListener('scroll', cancelPress, { passive: true });
-    const disposePress = () => { cancelPress(); this.parent.removeEventListener('scroll', cancelPress); };
+    const disposePress = () => { cancelPress(); };
     // Cmd+hover shows the light popup (CardPopover); with it off, only announces the hover and
     // Obsidian decides whether to preview (e.g. Cmd held).
     const hover = { el, file, view: this };
@@ -2159,7 +2405,8 @@ class NotePreview {
   // Marks the query words in the rendered preview (hiragana/katakana and width folded, as the search
   // does) and scrolls to the first one.
   markTerms(content) {
-    const terms = this.terms().filter(term => String(term).trim().length > 0);
+    const rawTerms = this.terms().filter(term => String(term).trim().length > 0);
+    const terms = [...new Set(rawTerms.map(normalizeSearch).map(term => term.trim()).filter(Boolean))];
     const doc = content.ownerDocument;
     if (!terms.length || typeof doc.createTreeWalker !== 'function') return;
     const walker = doc.createTreeWalker(content, 4 /* NodeFilter.SHOW_TEXT */);
@@ -2168,7 +2415,7 @@ class NotePreview {
     let first = null;
     let marks = 0;
     for (const node of nodes) {
-      const ranges = matchRanges(node.nodeValue, terms);
+      const ranges = matchRanges(node.nodeValue, rawTerms, terms);
       // From the end, so earlier offsets stay valid while splitting.
       for (let r = ranges.length - 1; r >= 0; r--) {
         const [at, end] = ranges[r];
@@ -2474,12 +2721,32 @@ class CardPopover {
   // The note's links and backlinks (Markdown notes only), newest first.
   related(file, limit = 10) {
     const resolved = this.app.metadataCache.resolvedLinks || {};
-    const paths = new Set(Object.keys(resolved[file.path] || {}));
-    for (const [source, targets] of Object.entries(resolved)) if (targets && targets[file.path]) paths.add(source);
+    const paths = new Set();
+    const direct = resolved[file.path];
+    if (direct) {
+      const targets = Object.keys(direct);
+      for (let i = 0; i < targets.length; i++) paths.add(targets[i]);
+    }
+    const backlinks = typeof this.plugin?.backlinks === 'function' ? this.plugin.backlinks() : null;
+    if (backlinks) {
+      const incoming = backlinks.get(file.path);
+      if (incoming) for (let i = 0; i < incoming.length; i++) paths.add(incoming[i]);
+    } else {
+      const sources = Object.keys(resolved);
+      for (let i = 0; i < sources.length; i++) {
+        const source = sources[i];
+        const targets = resolved[source];
+        if (targets && targets[file.path]) paths.add(source);
+      }
+    }
     paths.delete(file.path);
-    return [...paths].map(path => this.app.vault.getAbstractFileByPath(path))
-      .filter(f => f instanceof TFile && f.extension === 'md')
-      .sort((a, b) => b.stat.mtime - a.stat.mtime).slice(0, limit);
+    const files = [];
+    for (const path of paths) {
+      const f = this.app.vault.getAbstractFileByPath(path);
+      if (f instanceof TFile && f.extension === 'md') files.push(f);
+    }
+    files.sort((a, b) => b.stat.mtime - a.stat.mtime);
+    return files.slice(0, limit);
   }
 
   open(level, anchor, file, view, beside, focus) {
