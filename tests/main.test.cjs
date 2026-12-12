@@ -1850,3 +1850,41 @@ test('a nested navigation group in the startup header never creates a second pai
   assert.equal(f.startupLeft.children.length, 0);
   f.stop();
 });
+
+test('a short release on a loading button works even when the system click is lost', async () => {
+  const f = await loadingFixture();
+  const [home,search] = f.buttons;
+  const pointer = {pointerId: 1,button: 0,isPrimary: true,clientX: 8,clientY: 8,timeStamp: 17};
+  home.emit('pointerdown',pointer);
+  assert.equal(f.plugin.pendingHome == null || f.plugin.pendingHome === false,true);
+  home.emit('pointerup',{...pointer,timeStamp:85});
+  assert.equal(f.plugin.pendingHome,'loading');
+  assert.ok(Number.isFinite(f.plugin.startup.press));
+  home.emit('click',{detail:1});
+  search.emit('pointerdown',pointer);
+  search.emit('pointerup',{...pointer,timeStamp:120});
+  assert.equal(f.modals.length,1);
+  search.emit('click',{detail:1});
+  assert.equal(f.modals.length,1);
+  f.ready();await settle();
+  assert.deepEqual(f.calls.opens,[]);
+  search.emit('click',{detail:0});
+  assert.equal(f.modals.length,1);
+  f.stop();
+});
+
+test('startup pointer cancellation, drags and secondary touches never open a screen; accessible clicks still work', async () => {
+  const f = await loadingFixture();
+  const search=f.buttons[1];
+  const e={pointerId:4,button:0,isPrimary:true,clientX:7,clientY:14,timeStamp:3};
+  for(const what of ['cancel','drag','secondary','hold','moveBack']){
+    search.emit('pointerdown',{...e,isPrimary:what!=='secondary'});
+    if(what==='cancel')search.emit('pointercancel',e);
+    if(what==='moveBack')search.emit('pointermove',{...e,clientY:44});
+    search.emit('pointerup',{...e,clientX:what==='drag'?32:8,timeStamp:what==='hold'?1030:100});
+    assert.equal(f.modals.length,0,what);
+  }
+  search.emit('click',{detail:0});
+  assert.equal(f.modals.length,1);
+  f.stop();
+});

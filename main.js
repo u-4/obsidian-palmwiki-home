@@ -1517,7 +1517,8 @@ class PalmWikiHome extends Plugin {
       ['search', '', '検索', 'palmwiki-lite-nav-search', () => this.openSearch(leaf)],
     ];
     for (const [icon, label, name, kind, action] of actions) {
-      const el = button(doc, '', action, `${slot ? 'clickable-icon ' : ''}palmwiki-lite-nav-button ${kind}`);
+      const activation = loading ? this.startupActivation(bar, action) : null;
+      const el = button(doc, '', activation?.click || action, `${slot ? 'clickable-icon ' : ''}palmwiki-lite-nav-button ${kind}`);
       el.setAttribute('aria-label', name === 'Home' ? `Home（${homeLabel}）` : name);
       el.title = name === 'Home' ? `Home（${homeLabel}）` : name;
       const iconEl = doc.createElement('span');
@@ -1526,6 +1527,7 @@ class PalmWikiHome extends Plugin {
       if (!iconEl.firstChild && icon !== 'home') setIcon(iconEl, 'home'); // an icon this Obsidian lacks
       el.append(iconEl);
       if (loading) {
+        activation.listen(el);
         Object.assign(el.style, {
           width: 'var(--touch-size-m, 44px)', minHeight: 'var(--touch-size-m, 44px)',
           pointerEvents: 'auto', touchAction: 'manipulation',
@@ -1539,6 +1541,39 @@ class PalmWikiHome extends Plugin {
       bar.append(el);
     }
     return bar;
+  }
+
+  // The temporary header may be torn down between the release and the synthesized click.
+  // Only its own two buttons need this shortcut. Keyboard and accessibility clicks still work.
+  startupActivation(bar, action) {
+    let press = null;
+    let seenPointer = false;
+    const active = () => !this.disposed && this.loadingBar === bar && this.startup.ready == null;
+    const moved = evt => Math.hypot(evt.clientX - press.x, evt.clientY - press.y) > 10;
+    return {
+      click: evt => {
+        if (active() && (!seenPointer || evt.detail === 0)) action();
+      },
+      listen: el => {
+        el.addEventListener('pointerdown', evt => {
+          seenPointer = true;
+          press = null;
+          if (!active() || !evt.isPrimary || evt.button !== 0) return;
+          this.startup.press ??= globalThis.performance?.now() ?? 0;
+          press = { id: evt.pointerId, x: evt.clientX, y: evt.clientY, time: evt.timeStamp };
+        });
+        el.addEventListener('pointermove', evt => {
+          if (press && (press.id !== evt.pointerId || moved(evt))) press = null;
+        });
+        el.addEventListener('pointercancel', () => { press = null; });
+        el.addEventListener('pointerup', evt => {
+          const tap = active() && press && evt.pointerId === press.id
+            && evt.timeStamp - press.time < 800 && !moved(evt);
+          press = null;
+          if (tap) action();
+        });
+      },
+    };
   }
 
   // On phones the scrollable startup screen can precede the first workspace leaf.
@@ -3815,6 +3850,7 @@ class LiteSettings extends PluginSettingTab {
       timing.createEl('p', { text: '画面の読み込み開始からの経過時間です。ボタンの登録と表示には時間差があります。' });
       timing.createEl('div', { text: 'Homeの処理開始　' + ms(start) });
       timing.createEl('div', { text: '起動中のボタン　' + (loading == null ? this.plugin.startup.surface || '対象外' : ms(loading)) });
+      if (this.plugin.startup.press != null) timing.createEl('div', { text: '最初にボタンに触れた時点　' + ms(this.plugin.startup.press) });
       if (homeTap != null) timing.createEl('div', { text: '起動中にホームを受付　' + ms(homeTap) });
       if (searchTap != null) timing.createEl('div', { text: '起動中に検索を受付　' + ms(searchTap) });
       timing.createEl('div', { text: '通常のボタン　' + ms(header) });

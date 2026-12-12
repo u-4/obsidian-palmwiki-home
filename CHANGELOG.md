@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.18.3 — 2026-12-13
+
+- Accept a short press on either phone startup button on release, before the temporary header can disappear between the release and a synthesized click. Ignore the duplicate click, cancelled gestures, long presses and drags. Keep regular buttons and keyboard activation unchanged.
+- Record the first press time during startup in memory. Check cancellation and one-shot dispatch in 138 automated tests.
+
 ## 1.18.2 — 2026-12-13
 
 - Keep the two startup icons in one row even before plugin CSS loads. Distinguish a loading search from an empty result and suppress duplicate search screens while loading.
