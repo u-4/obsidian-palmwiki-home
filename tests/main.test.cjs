@@ -99,7 +99,7 @@ function load() {
       FuzzySuggestModal: class { constructor(app) { this.app = app; } setPlaceholder(text) { this.placeholder = text; } open() { modals.push(this); } },
       SuggestModal: class {
         // Mirrors instance fields of Obsidian's Modal that a subclass must not shadow (e.g. `selection`).
-        constructor(app) { this.app = app; this.selection = null; this.inputEl = { value: '', inputs: 0, dispatchEvent() { this.inputs++; } };
+        constructor(app) { this.app = app; this.selection = null; this.inputEl = Object.assign(doc.createElement('input'), { value: '', inputs: 0, dispatchEvent(evt) { this.inputs++; this.emit(evt.type, evt); } });
           this.scope = { keys: [], register(modifiers, key, func) { this.keys.push({ modifiers, key, func }); } }; }
         setPlaceholder(text) { this.placeholder = text; } setInstructions() {} open() { modals.push(this); } close() { this.closed = true; }
         selectSuggestion(value, evt) { this.close(); this.onChooseSuggestion(value, evt); }
@@ -1483,7 +1483,7 @@ async function startupFixture(mobile = true, count = 1001, delayed = false) {
   return { ...h, ...a, emit, ready, plugin, nav, left, attach, stop };
 }
 
-test('a phone can open the existing Home and search before layout, without scanning, duplicate bars or early vault work', async () => {
+test('a mobile view without a phone placeholder can open an existing Home and search before layout, without scanning, duplicate bars or early vault work', async () => {
   const f = await startupFixture();
   const bar = f.nav.nextElementSibling;
   assert.ok(bar);
@@ -1492,7 +1492,7 @@ test('a phone can open the existing Home and search before layout, without scann
   assert.equal(f.plugin.warmupState, null);
   bar.children[1].emit('click');
   assert.equal(f.modals.length, 1);
-  assert.equal(f.modals[0].getSuggestions('').length, 0);
+  assert.deepEqual(Array.from(f.modals[0].getSuggestions(''), row => row.kind), ['starting']);
   assert.equal(f.calls.enumerations, 0);
   bar.children[0].emit('click');
   await settle();
@@ -1686,5 +1686,167 @@ test('a later file selection cancels an early request, and a late header is not 
   f.ready(); f.attach(); f.plugin.syncBars();
   assert.equal(f.calls.creates, 0);
   assert.equal(f.plugin.startup.header, undefined);
+  f.stop();
+});
+
+async function loadingFixture() {
+  const f = await startupFixture(true, 4, true);
+  f.platform.isPhone = true;
+  const left = f.doc.createElement('div');
+  left.querySelector = () => left.firstElementChild;
+  f.doc.querySelector = sel => sel.includes('.mod-loading') ? left : null;
+  f.plugin.mountLoadingBar(f.doc);
+  return {...f, startupLeft:left, buttons:left.firstElementChild.children };
+}
+
+test('loading Home accepts one tap across restoration, never creates a base before ready and removes temporary controls', async () => {
+  const f = await loadingFixture();
+  f.plugin.mountLoadingBar(f.doc);
+  assert.equal(f.startupLeft.children.length, 1);
+  f.buttons[0].emit('click'); f.buttons[0].emit('click');
+  f.emit('ws:file-open',f.files.get('0.md')); await settle();
+  assert.equal(f.calls.opens.length, 0);
+  assert.equal(f.calls.creates, 0);
+  assert.equal(f.startupLeft.firstElementChild.attributes['aria-busy'], 'true');
+  f.attach(); f.ready(); await settle();
+  assert.deepEqual(f.calls.opens, ['PalmWiki Home.base']);
+  assert.equal(f.startupLeft.children.length, 0);
+  assert.equal(f.left.children.length, 2);
+  f.stop();
+});
+
+test('early input waits for the real workspace and refreshes without losing the query or offering to create', async () => {
+  const f = await loadingFixture();
+  f.buttons[0].emit('click'); f.buttons[1].emit('click');
+  const search = f.modals[0]; search.onOpen(); search.inputEl.value = '山道';
+  const rows = search.getSuggestions('山道');
+  assert.deepEqual(Array.from(rows, row => row.kind), ['starting']);
+  search.createFromInput();
+  assert.equal(f.calls.creates, 0);
+  assert.equal(f.calls.enumerations, 0);
+  assert.equal(f.startupLeft.firstElementChild.attributes['aria-busy'], undefined);
+  f.metadata.set('1.md', {frontmatter: {alias: '山道'}});
+  f.ready(); await settle();
+  assert.equal(search.inputEl.value,'山道'); assert.equal(search.inputEl.inputs, 1);
+  assert.ok(search.getSuggestions('山道').some(r => r.kind === 'note'));
+  assert.equal(f.calls.opens.length, 0); assert.equal(f.calls.creates, 0);
+  search.onClose(); f.stop();
+});
+
+test('a query submitted while loading runs once, and editing it or dismissing the search cancels submission', async () => {
+  for (const action of ['submit','edit','close']) {
+    const f = await loadingFixture();
+    f.buttons[1].emit('click');
+    const search = f.modals[0]; search.onOpen(); search.inputEl.value = '山道';
+    const choices = [];
+    search.onChooseSuggestion = row => choices.push(row.text);
+    search.selectSuggestion(search.getSuggestions('山道')[0]);
+    assert.equal(choices.length, 0);
+    if (action === 'edit') {search.inputEl.value = '海'; search.getSuggestions('海');}
+    if (action === 'close') search.onClose();
+    f.ready();
+    assert.deepEqual(choices, action === 'submit' ? ['山道'] : []);
+    f.stop();
+  }
+});
+
+test('loading buttons are removed on unload and a pending action cannot outlive the plugin', async () => {
+  const f = await loadingFixture();
+  f.buttons[0].emit('click'); f.stop(); f.ready(); await settle();
+  assert.equal(f.startupLeft.children.length, 0);
+  assert.equal(f.calls.opens.length, 0);
+});
+
+test('the startup row is horizontal, icon-only and tappable even before plugin CSS arrives', async () => {
+  const f = await loadingFixture();
+  const bar = f.startupLeft.firstElementChild;
+  assert.equal(bar.style.display, 'flex');
+  for (const el of bar.children) {
+    assert.equal(el.children.length, 1);
+    assert.equal(el.style.pointerEvents, 'auto');
+    assert.match(el.style.width, /touch-size-m/);
+    assert.ok(el.attributes['aria-label']);
+  }
+  f.buttons[0].emit('click');
+  assert.ok(Number.isFinite(f.plugin.startup.homeTap));
+  f.ready();
+  f.stop();
+});
+
+test('an empty early search shows a loading message, ignores Enter and cannot stack modals', async () => {
+  const f = await loadingFixture();
+  f.buttons[1].emit('click');
+  const search = f.modals[0]; search.onOpen();
+  f.buttons[1].emit('click');
+  assert.equal(f.modals.length, 1);
+  const [row] = search.getSuggestions('   ');
+  assert.equal(row.kind, 'starting');
+  const el = f.doc.createElement('div');
+  search.renderSuggestion(row, el);
+  assert.match(el.firstElementChild.textContent, /読み込/);
+  assert.ok(Number.isFinite(f.plugin.startup.searchTap));
+  search.selectSuggestion(row);
+  assert.equal(search.pendingQuery == null, true);
+  assert.equal(f.calls.enumerations, 0);
+  f.ready(); search.selectSuggestion(row);
+  assert.equal(search.inputEl.inputs, 1);
+  assert.equal(f.modals.length, 1);
+  search.onClose(); f.stop();
+});
+
+test('IME confirmation, another composition or any edit cancels a queued search even for unchanged trimmed text', async () => {
+  for (const action of ['composing', 'legacy', 'start', 'space', 'changeBack', 'inProgress']) {
+    const f = await loadingFixture();
+    f.buttons[1].emit('click');
+    const s = f.modals[0]; s.onOpen();
+    const el = s.inputEl;
+    el.value = '手帳';
+    const choices = [];
+    s.onChooseSuggestion = row => choices.push(row.text);
+    if (action === 'inProgress') el.emit('compositionstart');
+    s.selectSuggestion(s.getSuggestions(el.value)[0], {isComposing: action === 'composing', keyCode: action === 'legacy' ? 229 : 13});
+    if (action === 'start') { el.emit('compositionstart'); el.emit('compositionend'); }
+    if (action === 'space') { el.value += ' '; el.emit('input'); }
+    if (action === 'changeBack') { el.value = '手'; el.emit('input'); el.value = '手帳'; el.emit('input'); }
+    f.ready();
+    if (action === 'inProgress') {
+      assert.equal(el.inputs, 0);
+      el.emit('compositionend');
+    }
+    assert.deepEqual(choices, [], action);
+    assert.equal(el.inputs, 1);
+    s.onClose(); f.stop();
+  }
+});
+
+test('switching headers cannot open Home twice or let a late restore consume the last tap', async () => {
+  for (const action of ['both', 'normal', 'cancel']) {
+    const f = await loadingFixture();
+    if (action !== 'normal') f.buttons[0].emit('click');
+    f.attach(); f.emit('ws:layout-change');
+    const bar = f.nav.nextElementSibling;
+    bar.children[0].emit('click');
+    f.emit('ws:file-open',f.files.get('0.md'));
+    if (action === 'cancel') bar.children[1].emit('click');
+    await settle();
+    assert.deepEqual(f.calls.opens, []);
+    f.ready(); await settle();
+    assert.deepEqual(f.calls.opens, action === 'cancel' ? [] : ['PalmWiki Home.base']);
+    assert.equal(bar.attributes['aria-busy'], undefined);
+    f.stop();
+  }
+});
+
+test('a nested navigation group in the startup header never creates a second pair of buttons', async () => {
+  const f = await loadingFixture();
+  const header = f.doc.createElement('div');
+  header.querySelector = () => null;
+  header.append(f.startupLeft, f.left);
+  f.nav.closest = () => header;
+  f.attach(); f.plugin.syncBars();
+  assert.equal(f.nav.nextElementSibling, null);
+  f.ready();
+  assert.ok(f.nav.nextElementSibling);
+  assert.equal(f.startupLeft.children.length, 0);
   f.stop();
 });

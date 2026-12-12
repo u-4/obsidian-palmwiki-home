@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.18.2 — 2026-12-13
+
+- Keep the two startup icons in one row even before plugin CSS loads. Distinguish a loading search from an empty result and suppress duplicate search screens while loading.
+- If tapped during startup, show the first Home and Search request times in the existing local timing panel. No queries or note details are recorded.
+- Keep one Home request across phone header changes. Cancel pending searches on input edits or IME composition. Verify these transitions with 136 automated tests in total.
+
+## 1.18.1 — 2026-12-13
+
+- Offer Home and Search inside the temporary phone header if Obsidian exposes one. Only our own two buttons accept taps. The first Home request waits for its tab, search accepts text while the vault finishes loading, and the early controls are removed at layout readiness or unload.
+- Cover repeated requests, changed queries, cancellation and unload in 131 automated tests.
+
 ## 1.18.0 — 2026-12-13
 
 - On mobile, mount Home and Search on the current view's existing navigation header as soon as it is available. Keep background tabs, vault events and idle warmup on the normal startup path. If the Home file isn't known yet, wait for layout before creating it and cancel a pending request on another selection.

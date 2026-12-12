@@ -1107,7 +1107,7 @@ class PalmWikiHome extends Plugin {
       for (const name of ['layout-change', 'active-leaf-change', 'file-open', 'window-open', 'window-close']) {
         this.registerEvent(workspace.on(name, file => {
           if (this.startup.ready == null) {
-            if (name === 'file-open' && file) this.pendingHome = false;
+            if (name === 'file-open' && file && this.pendingHome !== 'loading') this.pendingHome = false;
             this.syncBars();
             return;
           }
@@ -1119,7 +1119,16 @@ class PalmWikiHome extends Plugin {
     };
     if (early) {
       listenForLayout();
+      this.mountLoadingBar(globalThis.document);
       this.syncBars();
+      if (Platform?.isPhone && !this.loadingBar) {
+        this.startupFrame = globalThis.requestAnimationFrame?.(() => {
+          this.startupFrame = null;
+          if (this.disposed || this.startup.ready != null) return;
+          this.mountLoadingBar(globalThis.document);
+          this.syncBars();
+        });
+      }
     }
     workspace.onLayoutReady(() => {
       if (this.disposed) return;
@@ -1164,9 +1173,11 @@ class PalmWikiHome extends Plugin {
       this.registerEvent(this.app.metadataCache.on('resolved', () => this.onLinksResolved()));
       this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.followRename(file, oldPath)));
       this.registerEvent(this.app.vault.on('delete', file => this.followDelete(file)));
+      this.removeLoadingBar();
       this.syncBars(true);
+      this.openSearchScreen?.workspaceReady?.();
       if (this.pendingHome) {
-        this.pendingHome = false;
+        this.clearHomeRequest();
         void this.openHome();
       }
       this.scheduleIdleWarmup();
@@ -1491,6 +1502,88 @@ class PalmWikiHome extends Plugin {
     this.syncTimer = setTimeout(() => { this.syncTimer = null; this.syncBars(); }, 50);
   }
 
+  makeBar(doc, slot, leaf, loading = false) {
+    const bar = doc.createElement('div');
+    bar.className = slot ? 'palmwiki-lite-nav is-in-header' : 'palmwiki-lite-nav';
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', 'PalmWiki navigation');
+    // Obsidian can paint the placeholder before it has added the plugin stylesheet.
+    if (loading) Object.assign(bar.style, { display: 'flex', alignItems: 'center', marginLeft: '4px', flexShrink: '0' });
+    // The Vault's name (or the set text) with an icon opens Home; search is an icon. In the header,
+    // the same class as the native buttons, so the theme styles them alike.
+    const homeLabel = this.settings.homeLabel.trim() || this.app.vault.getName();
+    const actions = [
+      [this.settings.homeIcon, homeLabel, 'Home', 'palmwiki-lite-nav-home', () => this.requestHome(bar, leaf, loading)],
+      ['search', '', '検索', 'palmwiki-lite-nav-search', () => this.openSearch(leaf)],
+    ];
+    for (const [icon, label, name, kind, action] of actions) {
+      const el = button(doc, '', action, `${slot ? 'clickable-icon ' : ''}palmwiki-lite-nav-button ${kind}`);
+      el.setAttribute('aria-label', name === 'Home' ? `Home（${homeLabel}）` : name);
+      el.title = name === 'Home' ? `Home（${homeLabel}）` : name;
+      const iconEl = doc.createElement('span');
+      iconEl.setAttribute('aria-hidden', 'true');
+      setIcon(iconEl, icon);
+      if (!iconEl.firstChild && icon !== 'home') setIcon(iconEl, 'home'); // an icon this Obsidian lacks
+      el.append(iconEl);
+      if (loading) {
+        Object.assign(el.style, {
+          width: 'var(--touch-size-m, 44px)', minHeight: 'var(--touch-size-m, 44px)',
+          pointerEvents: 'auto', touchAction: 'manipulation',
+        });
+      } else if (label) {
+        const text = doc.createElement('span');
+        text.className = 'palmwiki-lite-nav-label';
+        text.textContent = label;
+        el.append(text);
+      }
+      bar.append(el);
+    }
+    return bar;
+  }
+
+  // On phones the scrollable startup screen can precede the first workspace leaf.
+  // Use only its existing header, without enabling native actions or changing the note.
+  mountLoadingBar(doc) {
+    if (this.disposed || !Platform?.isPhone || this.startup.ready != null || this.loadingBar?.isConnected) return;
+    const left = doc?.querySelector?.('.app-container.mod-loading .view-header .view-header-left');
+    if (!left) {
+      this.startup.surface = doc?.querySelector?.('.app-container.mod-loading') ? '起動画面'
+        : doc?.querySelector?.('iframe[srcdoc]') ? '先行表示' : '画面の復元前';
+      return;
+    }
+    if (left.querySelector('.palmwiki-lite-nav')) return;
+    const bar = this.makeBar(doc, left, undefined, true);
+    bar.className += ' is-starting';
+    left.append(bar);
+    this.loadingBar = bar;
+    this.startup.loading = globalThis.performance?.now() ?? 0;
+  }
+
+  requestHome(bar, leaf, loading) {
+    if (this.disposed || (loading && this.loadingBar !== bar)) return;
+    if (!Platform?.isPhone || this.startup.ready != null) return void this.openHome(leaf);
+    // The phone can replace its header just before the restored file's own file-open.
+    // Both headers share one request until the destination is stable.
+    this.pendingHome = 'loading';
+    this.startup.homeTap ??= globalThis.performance?.now() ?? 0;
+    this.pendingHomeBar = bar;
+    bar.setAttribute('aria-busy', 'true');
+  }
+
+  clearHomeRequest() {
+    this.pendingHome = false;
+    this.pendingHomeBar?.removeAttribute('aria-busy');
+    this.pendingHomeBar = null;
+    this.loadingBar?.removeAttribute('aria-busy');
+  }
+
+  removeLoadingBar() {
+    this.loadingBar?.remove();
+    this.loadingBar = null;
+    if (this.startupFrame != null) globalThis.cancelAnimationFrame?.(this.startupFrame);
+    this.startupFrame = null;
+  }
+
   syncBars(initial = false) {
     if (this.disposed) return;
     const early = this.startup.ready == null;
@@ -1506,6 +1599,8 @@ class PalmWikiHome extends Plugin {
       // back/forward. A hidden navigation group still supplies the insertion point.
       const nav = root.querySelector?.(':scope > .view-header .view-header-nav-buttons');
       if (early && !nav) return; // Never create a temporary strip outside the phone's safe area.
+      if (early && this.loadingBar && (this.loadingBar.parentElement === nav.parentElement
+        || nav.closest('.view-header')?.contains(this.loadingBar))) return;
       const slot = nav || null;
       const previous = this.bars.get(leaf);
       if (previous?.root === root && previous.view === leaf.view && previous.slot === slot
@@ -1515,34 +1610,7 @@ class PalmWikiHome extends Plugin {
       previous?.header?.classList?.remove('palmwiki-has-nav');
       previous?.bar.remove();
       const doc = root.ownerDocument;
-      const bar = doc.createElement('div');
-      bar.className = slot ? 'palmwiki-lite-nav is-in-header' : 'palmwiki-lite-nav';
-      bar.setAttribute('role', 'toolbar');
-      bar.setAttribute('aria-label', 'PalmWiki navigation');
-      // The Vault's name (or the set text) with an icon opens Home; search is an icon. In the header,
-      // the same class as the native buttons, so the theme styles them alike.
-      const homeLabel = this.settings.homeLabel.trim() || this.app.vault.getName();
-      const actions = [
-        [this.settings.homeIcon, homeLabel, 'Home', 'palmwiki-lite-nav-home', () => void this.openHome(leaf)],
-        ['search', '', '検索', 'palmwiki-lite-nav-search', () => this.openSearch(leaf)],
-      ];
-      for (const [icon, label, name, kind, action] of actions) {
-        const el = button(doc, '', action, `${slot ? 'clickable-icon ' : ''}palmwiki-lite-nav-button ${kind}`);
-        el.setAttribute('aria-label', name === 'Home' ? `Home（${homeLabel}）` : name);
-        el.title = name === 'Home' ? `Home（${homeLabel}）` : name;
-        const iconEl = doc.createElement('span');
-        iconEl.setAttribute('aria-hidden', 'true');
-        setIcon(iconEl, icon);
-        if (!iconEl.firstChild && icon !== 'home') setIcon(iconEl, 'home'); // an icon this Obsidian lacks
-        el.append(iconEl);
-        if (label) {
-          const text = doc.createElement('span');
-          text.className = 'palmwiki-lite-nav-label';
-          text.textContent = label;
-          el.append(text);
-        }
-        bar.append(el);
-      }
+      const bar = this.makeBar(doc, slot, leaf);
       // Own buttons only, rather than patching another plugin's title/search DOM.
       if (slot) slot.after(bar); else root.prepend(bar);
       if (slot && (initial || early)) this.startup.header ??= globalThis.performance?.now() ?? 0;
@@ -1751,8 +1819,12 @@ class PalmWikiHome extends Plugin {
 
   openUnifiedSearch(leaf) {
     if (this.disposed || typeof SuggestModal !== 'function') return;
+    if (this.startup.ready == null) {
+      if (this.openSearchScreen) return;
+      this.startup.searchTap ??= globalThis.performance?.now() ?? 0;
+    }
     if (leaf) this.app.workspace.setActiveLeaf(leaf, { focus: true });
-    this.pendingHome = false;
+    this.clearHomeRequest();
     new UnifiedSearch(this.app, this).open();
   }
 
@@ -1819,6 +1891,9 @@ class PalmWikiHome extends Plugin {
 
   onunload() {
     this.disposed = true;
+    this.removeLoadingBar();
+    this.clearHomeRequest();
+    this.openSearchScreen?.close?.();
     this.cancelWarmup();
     if (this.syncTimer !== null) clearTimeout(this.syncTimer);
     if (this.attachmentTimer !== null) clearTimeout(this.attachmentTimer);
@@ -3285,7 +3360,22 @@ class UnifiedSearch extends (SuggestModal || class {}) {
     });
   }
 
+  workspaceReady() {
+    if (this.composing) {
+      this.refreshAfterComposition = true;
+      return;
+    }
+    const query = this.inputEl.value.trim();
+    if (query && this.pendingQuery === query) {
+      this.pendingQuery = null;
+      this.selectSuggestion({ kind: 'body', text: query });
+      return;
+    }
+    this.inputEl.dispatchEvent(new (this.inputEl.ownerDocument?.defaultView?.Event || Event)('input'));
+  }
+
   createFromInput() {
+    if (this.plugin.startup?.ready == null) return;
     const query = (this.inputEl?.value || '').trim();
     if (!query) return;
     this.close();
@@ -3295,6 +3385,21 @@ class UnifiedSearch extends (SuggestModal || class {}) {
   onOpen() {
     super.onOpen?.();
     this.plugin.openSearchScreen = this;
+    if (this.plugin.startup?.ready == null) {
+      // Re-trimming alone cannot distinguish a submitted query from an edit or an IME commit.
+      this.inputEl.addEventListener('input', () => { this.pendingQuery = null; });
+      this.inputEl.addEventListener('compositionstart', () => {
+        this.pendingQuery = null;
+        this.composing = true;
+      });
+      this.inputEl.addEventListener('compositionend', () => {
+        this.composing = false;
+        if (this.refreshAfterComposition && this.plugin.openSearchScreen === this) {
+          this.refreshAfterComposition = false;
+          this.workspaceReady();
+        }
+      });
+    }
     this.modalEl?.classList?.add('palmwiki-search');
     if (!this.plugin.settings.searchPreview || !this.modalEl) return;
     if (!wideEnoughForPreview(this.modalEl.ownerDocument?.defaultView || globalThis.activeWindow)) return;
@@ -3309,6 +3414,8 @@ class UnifiedSearch extends (SuggestModal || class {}) {
   }
 
   onClose() {
+    this.pendingQuery = null;
+    this.refreshAfterComposition = false;
     super.onClose?.();
     if (this.plugin.openSearchScreen === this) this.plugin.openSearchScreen = null;
     this.pane?.dispose();
@@ -3349,6 +3456,12 @@ class UnifiedSearch extends (SuggestModal || class {}) {
 
   getSuggestions(input) {
     const query = input.trim();
+    // Let the user type immediately, but do not scan a partially restored vault,
+    // offer to create duplicates or carry stale results across layout restoration.
+    if (this.plugin.startup && this.plugin.startup.ready == null) {
+      if (query !== this.pendingQuery) this.pendingQuery = null;
+      return [{ kind: 'starting', text: query }];
+    }
     const rows = [];
     for (const source of SEARCH_SOURCES) rows.push(...source(this, query, rows));
     return rows;
@@ -3360,7 +3473,9 @@ class UnifiedSearch extends (SuggestModal || class {}) {
     const title = doc.createElement('div');
     const meta = doc.createElement('small');
     meta.className = 'palmwiki-search-meta';
-    if (row.kind === 'note') {
+    if (row.kind === 'starting') {
+      title.textContent = row.text ? '読み込み後に本文を検索：「' + row.text + '」' : 'ノートを読み込んでいます。先に入力できます。';
+    } else if (row.kind === 'note') {
       title.textContent = row.file.basename;
       const terms = normalizeSearch(this.inputEl?.value || '').split(/\s+/).filter(Boolean);
       const viaAlias = row.note && terms.length && !terms.every(term => row.note.titleKey.includes(term));
@@ -3386,6 +3501,13 @@ class UnifiedSearch extends (SuggestModal || class {}) {
   }
 
   selectSuggestion(row, evt) {
+    if (row.kind === 'starting') {
+      if (this.composing || evt?.isComposing || evt?.keyCode === 229) return;
+      if (!row.text || row.text !== this.inputEl.value.trim()) return;
+      if (this.plugin.startup.ready == null) this.pendingQuery = row.text;
+      else this.selectSuggestion({ kind: 'body', text: row.text }, evt);
+      return;
+    }
     if (row.kind === 'word' && this.inputEl) {
       // Complete the last word and keep the screen open.
       const words = this.inputEl.value.split(/(\s+)/);
@@ -3686,13 +3808,16 @@ class LiteSettings extends PluginSettingTab {
     containerEl.empty();
     containerEl.createEl('p', { text: '一覧とフィルターはBases、検索はPalmWiki Home、ページ移動は選択したコマンドが担当します。' });
     if (Platform?.isMobile) {
-      const { start, header, ready } = this.plugin.startup;
+      const { start, loading, header, ready, homeTap, searchTap } = this.plugin.startup;
       const timing = containerEl.createEl('details');
       timing.createEl('summary', { text: '起動時の処理時間' });
       const ms = value => value == null ? '未計測' : Math.round(value) + ' ms';
       timing.createEl('p', { text: '画面の読み込み開始からの経過時間です。ボタンの登録と表示には時間差があります。' });
       timing.createEl('div', { text: 'Homeの処理開始　' + ms(start) });
-      timing.createEl('div', { text: '上部ボタンの登録　' + ms(header) });
+      timing.createEl('div', { text: '起動中のボタン　' + (loading == null ? this.plugin.startup.surface || '対象外' : ms(loading)) });
+      if (homeTap != null) timing.createEl('div', { text: '起動中にホームを受付　' + ms(homeTap) });
+      if (searchTap != null) timing.createEl('div', { text: '起動中に検索を受付　' + ms(searchTap) });
+      timing.createEl('div', { text: '通常のボタン　' + ms(header) });
       timing.createEl('div', { text: '画面の準備完了　' + ms(ready) });
     }
     let homeInput;
