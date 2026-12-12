@@ -1025,6 +1025,8 @@ function button(doc, text, action, className) {
 
 class PalmWikiHome extends Plugin {
   async onload() {
+    // These page-relative times stay in memory. They do not measure screen presentation.
+    this.startup = { start: globalThis.performance?.now() ?? 0 };
     const saved = await this.loadData();
     this.settings = { ...DEFAULTS };
     if (saved && typeof saved === 'object') {
@@ -1099,14 +1101,35 @@ class PalmWikiHome extends Plugin {
     this.setupPaste();
     this.addRibbonIcon('home', 'PalmWiki Home', () => void this.openHome());
     this.addRibbonIcon('search', '検索', () => this.openSearch());
-    this.app.workspace.onLayoutReady(() => {
-      if (this.disposed) return;
+    const workspace = this.app.workspace;
+    const early = Platform?.isMobile && !workspace.layoutReady;
+    const listenForLayout = () => {
       for (const name of ['layout-change', 'active-leaf-change', 'file-open', 'window-open', 'window-close']) {
-        this.registerEvent(this.app.workspace.on(name, () => {
+        this.registerEvent(workspace.on(name, file => {
+          if (this.startup.ready == null) {
+            if (name === 'file-open' && file) this.pendingHome = false;
+            this.syncBars();
+            return;
+          }
           this.scheduleBars();
           // A Home that was hidden catches up once it shows again.
           for (const view of this.cardViews) if (view.stale || view.imagesStale) view.scheduleViewport();
         }));
+      }
+    };
+    if (early) {
+      listenForLayout();
+      this.syncBars();
+    }
+    workspace.onLayoutReady(() => {
+      if (this.disposed) return;
+      this.startup.ready = globalThis.performance?.now() ?? 0;
+      if (!early) listenForLayout();
+      else {
+        // Early input may have seen an incomplete vault before its events were available.
+        this.invalidateSearchCache();
+        this.invalidateRanks();
+        this.backlinksCache = null;
       }
       this.registerEvent(this.app.metadataCache.on('changed', file => {
         this.linkChanges.add(file.path);
@@ -1116,11 +1139,23 @@ class PalmWikiHome extends Plugin {
       for (const name of ['create', 'modify', 'delete', 'rename']) {
         this.registerEvent(this.app.vault.on(name, (file, oldPath) => {
           if (!(file instanceof TFile)) return;
-          if (file.extension === 'md') {
+          // Count all Markdown files, including excluded ones, independently of display membership.
+          const md = file.extension.toLowerCase() === 'md';
+          const wasMd = name === 'rename' && /\.md$/i.test(oldPath);
+          if (this.noteSearchCache && name !== 'modify') {
+            const added = md && name !== 'delete';
+            const removed = wasMd || (md && name === 'delete');
+            this.noteSearchCache.sourceCount += Number(added) - Number(removed);
+          }
+          if (md) {
             if (name === 'delete') this.deleteSearchNote(file.path);
             else if (name === 'create' || name === 'rename') this.updateSearchNote(file, oldPath);
             if (name !== 'modify') { this.linkChanges.add(file.path); if (oldPath) this.linkChanges.add(oldPath); }
             return;
+          }
+          if (wasMd) {
+            this.deleteSearchNote(oldPath);
+            this.linkChanges.add(oldPath);
           }
           this.queueAttachment(file.path, oldPath);
         }));
@@ -1129,7 +1164,11 @@ class PalmWikiHome extends Plugin {
       this.registerEvent(this.app.metadataCache.on('resolved', () => this.onLinksResolved()));
       this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.followRename(file, oldPath)));
       this.registerEvent(this.app.vault.on('delete', file => this.followDelete(file)));
-      this.syncBars();
+      this.syncBars(true);
+      if (this.pendingHome) {
+        this.pendingHome = false;
+        void this.openHome();
+      }
       this.scheduleIdleWarmup();
     });
   }
@@ -1139,33 +1178,44 @@ class PalmWikiHome extends Plugin {
   }
 
   invalidateSearchCache() {
+    // A settings change also invalidates a partly built list.
+    const st = this.warmupState;
+    if (st?.notesFiles) st.notesFiles = st.notesMap = st.touched = null;
     this.noteSearchCache = null;
     this.noteSearchList = null;
   }
 
   updateSearchNote(file, oldPath) {
-    const cache = this.noteSearchCache;
-    if (!cache || !(file instanceof TFile) || file.extension !== 'md') return;
-    const hadOld = oldPath ? cache.map.delete(oldPath) : false;
-    const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' && this.app.metadataCache.isUserIgnored(file.path);
-    if (inFolders(file.path, this.settings.searchExcludeFolders) || ignored) {
-      cache.map.delete(file.path);
-      if (hadOld) cache.sourceCount--;
-    } else {
-      const existed = cache.map.has(file.path);
-      cache.map.set(file.path, makeSearchNote(this.app, file));
-      if (!hadOld && !existed) cache.sourceCount++;
+    if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'md') return;
+    if (oldPath) this.deleteSearchNote(oldPath);
+    const st = this.warmupState;
+    if (st?.touched) {
+      st.touched.add(file.path);
+      this.putSearchNote(st.notesMap, file);
     }
+    const cache = this.noteSearchCache;
+    if (!cache) return;
+    this.putSearchNote(cache.map, file);
     this.noteSearchList = null;
   }
 
+  putSearchNote(map, file) {
+    if (inFolders(file.path, this.settings.searchExcludeFolders) || this.app.metadataCache.isUserIgnored?.(file.path)) {
+      map.delete(file.path);
+    } else {
+      map.set(file.path, makeSearchNote(this.app, file));
+    }
+  }
+
   deleteSearchNote(path) {
+    const st = this.warmupState;
+    if (st?.touched) {
+      st.touched.add(path);
+      st.notesMap.delete(path);
+    }
     const cache = this.noteSearchCache;
     if (!cache) return;
-    if (cache.map.delete(path)) {
-      cache.sourceCount = Math.max(0, cache.sourceCount - 1);
-      this.noteSearchList = null;
-    }
+    if (cache.map.delete(path)) this.noteSearchList = null;
   }
 
   getSearchableNotes() {
@@ -1176,13 +1226,8 @@ class PalmWikiHome extends Plugin {
       if (!this.noteSearchList) this.noteSearchList = [...this.noteSearchCache.map.values()];
       return this.noteSearchList;
     }
-    const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' ? p => this.app.metadataCache.isUserIgnored(p) : () => false;
     const map = new Map();
-    for (let i = 0; i < mdFiles.length; i++) {
-      const file = mdFiles[i];
-      if (inFolders(file.path, excluded) || ignored(file.path)) continue;
-      map.set(file.path, makeSearchNote(this.app, file));
-    }
+    for (const file of mdFiles) this.putSearchNote(map, file);
     this.noteSearchCache = { map, excludedKey, sourceCount: mdFiles.length };
     this.noteSearchList = [...map.values()];
     return this.noteSearchList;
@@ -1226,21 +1271,24 @@ class PalmWikiHome extends Plugin {
         st.notesIdx = 0;
         st.notesMap = new Map();
         st.notesKey = excludedKey;
+        // Vault events update the partial map directly. The initial file list may still
+        // contain a deleted file or an older object for a path that has been reused.
+        st.touched = new Set();
       }
-      const ignored = typeof this.app.metadataCache.isUserIgnored === 'function' ? p => this.app.metadataCache.isUserIgnored(p) : () => false;
       const end = Math.min(st.notesFiles.length, st.notesIdx + WARMUP_NOTES_BATCH);
       for (; st.notesIdx < end; st.notesIdx++) {
         const file = st.notesFiles[st.notesIdx];
-        if (inFolders(file.path, excluded) || ignored(file.path)) continue;
-        st.notesMap.set(file.path, makeSearchNote(this.app, file));
+        if (!st.touched.has(file.path)) this.putSearchNote(st.notesMap, file);
       }
       if (st.notesIdx >= st.notesFiles.length) {
-        if (!this.noteSearchCache) {
-          this.noteSearchCache = { map: st.notesMap, excludedKey: st.notesKey, sourceCount: st.notesFiles.length };
+        if (!this.noteSearchCache && st.notesKey === excludedKey) {
+          const sourceCount = st.touched.size ? this.app.vault.getMarkdownFiles().length : st.notesFiles.length;
+          this.noteSearchCache = { map: st.notesMap, excludedKey: st.notesKey, sourceCount };
           this.noteSearchList = null;
         }
         st.notesFiles = null;
         st.notesMap = null;
+        st.touched = null;
         st.phase = 'rank';
       }
       this.warmupTimer = setTimeout(() => { this.warmupTimer = null; this.runWarmupStep(); }, WARMUP_STEP_MS);
@@ -1443,10 +1491,11 @@ class PalmWikiHome extends Plugin {
     this.syncTimer = setTimeout(() => { this.syncTimer = null; this.syncBars(); }, 50);
   }
 
-  syncBars() {
+  syncBars(initial = false) {
     if (this.disposed) return;
+    const early = this.startup.ready == null;
     const live = new Set();
-    this.app.workspace.iterateAllLeaves(leaf => {
+    const visit = leaf => {
       if (leaf.isDeferred) return; // Never eagerly load background tabs.
       const root = leaf.view?.containerEl;
       if (!root?.isConnected || root.closest('.popover, .hover-popover')) return;
@@ -1456,6 +1505,7 @@ class PalmWikiHome extends Plugin {
       // Keep our buttons inside the standard header's safe area even when the phone hides
       // back/forward. A hidden navigation group still supplies the insertion point.
       const nav = root.querySelector?.(':scope > .view-header .view-header-nav-buttons');
+      if (early && !nav) return; // Never create a temporary strip outside the phone's safe area.
       const slot = nav || null;
       const previous = this.bars.get(leaf);
       if (previous?.root === root && previous.view === leaf.view && previous.slot === slot
@@ -1495,6 +1545,7 @@ class PalmWikiHome extends Plugin {
       }
       // Own buttons only, rather than patching another plugin's title/search DOM.
       if (slot) slot.after(bar); else root.prepend(bar);
+      if (slot && (initial || early)) this.startup.header ??= globalThis.performance?.now() ?? 0;
       const Observer = doc.defaultView?.MutationObserver;
       const watched = slot ? slot.parentElement : root;
       const observer = Observer ? new Observer(() => {
@@ -1520,7 +1571,14 @@ class PalmWikiHome extends Plugin {
       resize?.observe(header);
       if (title) resize?.observe(title); // a new note's title
       this.bars.set(leaf, { root, view: leaf.view, bar, header, observer, resize, slot, update });
-    });
+    };
+    if (early) {
+      // During restoration touch only the current view, never a deferred or background tab.
+      const leaf = this.app.workspace.getMostRecentLeaf?.();
+      if (leaf) visit(leaf);
+      return;
+    }
+    this.app.workspace.iterateAllLeaves(visit);
     for (const [leaf, record] of this.bars) {
       if (!live.has(leaf)) {
         record.observer?.disconnect(); record.resize?.disconnect(); record.header?.classList?.remove('palmwiki-has-nav'); record.bar.remove(); this.bars.delete(leaf);
@@ -1533,6 +1591,12 @@ class PalmWikiHome extends Plugin {
     try {
       const path = safeHomePath(this.settings.homePath);
       if (!path) throw new Error('設定のHomeパスはVault内の.baseファイルにしてください。');
+      // While the vault is loading an absent entry can mean "not yet discovered".
+      // Defer creation until the normal startup path is safe.
+      if (this.startup.ready == null && !this.app.vault.getAbstractFileByPath(path)) {
+        this.pendingHome = true;
+        return;
+      }
       // Serialize first-click creation. Existing files are never overwritten.
       if (!this.homePromise) {
         const request = this.ensureHome(path);
@@ -1594,7 +1658,13 @@ class PalmWikiHome extends Plugin {
   onLinksResolved() {
     const changed = this.linkChanges;
     this.linkChanges = new Set();
-    if (changed.size) { this.rankDirty = true; this.backlinksCache = null; }
+    // A ranker is a snapshot. Do not let an old in-flight calculation clear a
+    // newer change, even if only the link destinations changed (same graph size).
+    if (changed.size) {
+      this.rankDirty = true;
+      this.backlinksCache = null;
+      if (this.warmupState) this.warmupState.ranker = null;
+    }
     if (this.disposed || !this.scope || !changed.size) return;
     if (this.scopeCache?.path === this.scope && !scopeAffected(this.app, this.scopeCache, changed)) return;
     this.scopeCache = null;
@@ -1682,7 +1752,13 @@ class PalmWikiHome extends Plugin {
   openUnifiedSearch(leaf) {
     if (this.disposed || typeof SuggestModal !== 'function') return;
     if (leaf) this.app.workspace.setActiveLeaf(leaf, { focus: true });
+    this.pendingHome = false;
     new UnifiedSearch(this.app, this).open();
+  }
+
+  invalidateRanks() {
+    this.rankCache = null;
+    if (this.warmupState) this.warmupState.ranker = null;
   }
 
   // Link ranks are worked out when a body search needs them. After the links change they are kept
@@ -3251,9 +3327,13 @@ class UnifiedSearch extends (SuggestModal || class {}) {
   }
 
   notes() {
-    if (!this.cache) this.cache = typeof this.plugin.getSearchableNotes === 'function'
-      ? this.plugin.getSearchableNotes()
-      : searchableNotes(this.app, this.plugin.settings.searchExcludeFolders);
+    // An open modal must not retain a list the plugin has invalidated. Avoid
+    // enumerating the vault on every keystroke if nothing changed.
+    if (this.plugin.getSearchableNotes) {
+      if (!this.cache || this.cache !== this.plugin.noteSearchList) this.cache = this.plugin.getSearchableNotes();
+    } else if (!this.cache) {
+      this.cache = searchableNotes(this.app, this.plugin.settings.searchExcludeFolders);
+    }
     return this.cache;
   }
 
@@ -3604,7 +3684,17 @@ class LiteSettings extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl('p', { text: '一覧とフィルターはBases、検索とページ移動は選択した外部コマンドが担当します。' });
+    containerEl.createEl('p', { text: '一覧とフィルターはBases、検索はPalmWiki Home、ページ移動は選択したコマンドが担当します。' });
+    if (Platform?.isMobile) {
+      const { start, header, ready } = this.plugin.startup;
+      const timing = containerEl.createEl('details');
+      timing.createEl('summary', { text: '起動時の処理時間' });
+      const ms = value => value == null ? '未計測' : Math.round(value) + ' ms';
+      timing.createEl('p', { text: '画面の読み込み開始からの経過時間です。ボタンの登録と表示には時間差があります。' });
+      timing.createEl('div', { text: 'Homeの処理開始　' + ms(start) });
+      timing.createEl('div', { text: '上部ボタンの登録　' + ms(header) });
+      timing.createEl('div', { text: '画面の準備完了　' + ms(ready) });
+    }
     let homeInput;
     new Setting(containerEl).setName('Homeの.baseファイル')
       .setDesc('初めてHomeを押したときだけ作成します。既存ファイル・ノート・設定は上書きしません。')
@@ -3649,14 +3739,14 @@ class LiteSettings extends PluginSettingTab {
       .setDesc('日誌（デイリーノートのフォルダ）からのリンクは、その日に触れたものすべてに向くので、順位への影響を4分の1にします。')
       .addToggle(toggle => toggle.setValue(this.plugin.settings.rankWeakDaily).onChange(async value => {
         this.plugin.settings.rankWeakDaily = value;
-        this.plugin.rankCache = null;
+        this.plugin.invalidateRanks();
         try { await this.plugin.saveSettings(); } catch { new Notice('設定を保存できませんでした。'); }
       }));
     new Setting(containerEl).setName('リンクの多い順：下げるフォルダ')
       .setDesc('ここに入れたフォルダのノートは下に並びます（順位を10分の1にします）。完了した案件やアーカイブなど。カンマで区切ります。空にすると下げません。')
       .addText(text => text.setValue(this.plugin.settings.rankDownFolders.join(', ')).onChange(async value => {
         this.plugin.settings.rankDownFolders = value.split(',').map(f => f.trim().replace(/\/+$/, '')).filter(Boolean).slice(0, 50);
-        this.plugin.rankCache = null;
+        this.plugin.invalidateRanks();
         try { await this.plugin.saveSettings(); } catch { new Notice('設定を保存できませんでした。'); }
       }));
     new Setting(containerEl).setName('検索から外すフォルダ')

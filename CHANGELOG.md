@@ -1,6 +1,12 @@
 # Changelog
 
+## 1.18.0 — 2026-12-13
 
+- On mobile, mount Home and Search on the current view's existing navigation header as soon as it is available. Keep background tabs, vault events and idle warmup on the normal startup path. If the Home file isn't known yet, wait for layout before creating it and cancel a pending request on another selection.
+- Show in-memory load, button registration and workspace timing under a collapsed disclosure in mobile settings. These times measure registration, not first paint.
+- Keep title and alias batches current across renames, additions, removals and metadata changes. Refresh an open search on its next query without rescanning on every keystroke.
+- Restart only an obsolete in-progress link calculation. Keep the existing ranking and five-minute policy for already cached ranks.
+- Verified with 127 automated tests, including simulated startup on mobile and desktop.
 
 ## 1.17.0 — 2026-12-06
 

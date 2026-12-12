@@ -1452,3 +1452,239 @@ test('CardPopover removes document listeners when all Home views close', async (
   assert.equal(f.plugin.cardPopover.keyDoc, null);
   f.stop();
 });
+
+// Separate the mobile header becoming usable from the workspace finishing startup.
+async function startupFixture(mobile = true, count = 1001, delayed = false) {
+  const h = load();
+  h.platform.isMobile = mobile;
+  const a = appDouble(h.doc, count);
+  const handlers = new Map();
+  for (const target of [a.app.workspace, a.app.vault, a.app.metadataCache]) {
+    target.on = (name, fn) => {
+      const key = target === a.app.workspace ? 'ws:' + name : name;
+      if (!handlers.has(key)) handlers.set(key, []);
+      handlers.get(key).push(fn);
+      return {};
+    };
+  }
+  const emit = (name, ...args) => { for (const cb of handlers.get(name) || []) cb(...args); };
+  let ready;
+  a.app.workspace.layoutReady = false;
+  a.app.workspace.onLayoutReady = fn => { ready = () => { a.app.workspace.layoutReady = true; fn(); }; };
+  const nav = h.doc.createElement('div'), left = h.doc.createElement('div');
+  left.append(nav); a.leaf.view.containerEl.append(left);
+  const attach = () => { a.leaf.view.containerEl.querySelector = sel => sel.includes('view-header-nav-buttons') ? nav : null; };
+  if (!delayed) attach();
+  const home = new TFile('PalmWiki Home.base');
+  a.files.set(home.path, home);
+  const plugin = new h.Main(a.app);
+  await plugin.onload();
+  const stop = () => { plugin.onunload(); plugin.unload(); };
+  return { ...h, ...a, emit, ready, plugin, nav, left, attach, stop };
+}
+
+test('a phone can open the existing Home and search before layout, without scanning, duplicate bars or early vault work', async () => {
+  const f = await startupFixture();
+  const bar = f.nav.nextElementSibling;
+  assert.ok(bar);
+  assert.equal(f.calls.enumerations, 0);
+  f.clock.tick(10000);
+  assert.equal(f.plugin.warmupState, null);
+  bar.children[1].emit('click');
+  assert.equal(f.modals.length, 1);
+  assert.equal(f.modals[0].getSuggestions('').length, 0);
+  assert.equal(f.calls.enumerations, 0);
+  bar.children[0].emit('click');
+  await settle();
+  assert.deepEqual(f.calls.opens, ['PalmWiki Home.base']);
+  assert.equal(f.calls.creates, 0);
+  f.ready(); f.emit('ws:layout-change'); f.clock.tick();
+  assert.equal(f.nav.nextElementSibling, bar);
+  assert.equal(f.left.children.length, 2);
+  f.stop();
+  assert.equal(f.nav.nextElementSibling, null);
+});
+
+test('a delayed phone header can attach on activation, without inserting outside the header or creating a missing base', async () => {
+  const f = await startupFixture(true, 1, true);
+  f.files.delete('PalmWiki Home.base');
+  assert.equal(f.plugin.bars.size, 0);
+  f.leaf.isDeferred = true; f.attach(); f.emit('ws:active-leaf-change', f.leaf);
+  assert.equal(f.plugin.bars.size, 0);
+  f.leaf.isDeferred = false; f.emit('ws:file-open');
+  assert.ok(f.nav.nextElementSibling);
+  f.nav.nextElementSibling.children[0].emit('click'); await settle();
+  assert.equal(f.calls.creates, 0);
+  f.files.set('PalmWiki Home.base', new TFile('PalmWiki Home.base'));
+  f.ready(); await settle();
+  assert.deepEqual(f.calls.opens, ['PalmWiki Home.base']);
+  assert.equal(f.calls.creates, 0);
+  f.stop();
+});
+
+test('desktop keeps normal startup, and unloading during phone startup releases its bar and queued action', async () => {
+  for (const mobile of [true, false]) {
+    const f = await startupFixture(mobile, 1);
+    if (!mobile) assert.equal(f.nav.nextElementSibling, null);
+    else {
+      f.files.delete('PalmWiki Home.base');
+      f.nav.nextElementSibling.children[0].emit('click');
+    }
+    f.stop(); f.ready(); f.clock.tick(10000); await settle();
+    assert.equal(f.nav.nextElementSibling, null);
+    assert.equal(f.plugin.warmupState, null);
+    assert.equal(f.calls.creates, 0); assert.equal(f.calls.opens.length, 0);
+  }
+});
+
+test('a search started before layout discards partial metadata when the workspace finishes loading', async () => {
+  const f = await startupFixture(true, 2);
+  const search = new f.UnifiedSearch(f.app, f.plugin);
+  assert.equal(search.getSuggestions('fresh').some(r => r.kind === 'note'), false);
+  f.metadata.set('0.md', {frontmatter: { aliases: ['fresh'] }});
+  f.ready();
+  assert.ok(search.getSuggestions('fresh').some(r => r.kind === 'note'));
+  f.stop();
+});
+
+function runUntil(f, condition) {
+  f.clock.tick(5000);
+  for (let i = 0; i < 40 && !condition(); i++) f.clock.tick(50);
+  assert.ok(condition(), 'warmup must reach the requested stage');
+}
+function finishWarmup(f) {
+  for (let i = 0; i < 40 && f.plugin.warmupState; i++) f.clock.tick(50);
+  assert.equal(f.plugin.warmupState, null);
+}
+function indexSnapshot(notes) {
+  return Array.from(notes, n => [n.file.path, n.title, ...n.aliases]).sort((a,b) => a[0].localeCompare(b[0]));
+}
+for (const mobile of [true, false]) {
+  const device = mobile ? 'phone' : 'desktop';
+  test(device + ': a rename, alias edit and a same-count replacement during batch indexing survive publication', async () => {
+    const f = await startupFixture(mobile);
+    f.ready();
+    f.metadata.set('0.md', { frontmatter: { aliases: ['old'] } });
+    runUntil(f, () => f.plugin.warmupState?.notesIdx === 500);
+    f.metadata.set('0.md', { frontmatter: { aliases: ['current'] } });
+    f.emit('changed', f.files.get('0.md'));
+    const moved = f.files.get('1.md');
+    f.files.delete(moved.path); moved.path = 'new.md'; moved.basename = 'new'; f.files.set(moved.path, moved);
+    f.emit('rename', moved, '1.md');
+    const gone = f.files.get('950.md');
+    f.files.delete(gone.path); f.emit('delete', gone);
+    const added = new TFile('extra.md'); f.files.set(added.path, added); f.emit('create', added);
+    finishWarmup(f);
+    assert.ok(f.plugin.noteSearchCache);
+    assert.deepEqual(indexSnapshot(f.plugin.noteSearchCache.map.values()), indexSnapshot(f.searchableNotes(f.app, f.plugin.settings.searchExcludeFolders)));
+    assert.equal(f.plugin.noteSearchCache.sourceCount, 1001);
+    assert.equal(f.calls.reads.length, 0);
+    f.stop();
+  });
+
+  test(device + ': resolving links between rank slices cannot publish the superseded graph', async () => {
+    const f = await startupFixture(mobile, 3);
+    f.ready();
+    const graph = f.app.metadataCache.resolvedLinks = { '0.md': {'1.md': 1}, '1.md': {}, '2.md': {} };
+    runUntil(f, () => f.plugin.warmupState?.ranker);
+    graph['0.md'] = { '2.md': 1 };
+    f.emit('changed', f.files.get('0.md')); f.emit('resolved');
+    finishWarmup(f);
+    assert.deepEqual([...f.plugin.linkRanks()], [...f.linkRanks(graph)]);
+    assert.deepEqual([...f.plugin.backlinks().get('2.md')], ['0.md']);
+    assert.equal(f.plugin.rankDirty, false);
+    f.stop();
+  });
+}
+
+test('an open search updates on the next query after a change and reuses the same list between changes', async () => {
+  const f = await startupFixture(true, 2); f.ready();
+  const s = new f.UnifiedSearch(f.app, f.plugin);
+  s.getSuggestions('test'); s.getSuggestions('testing');
+  assert.equal(f.calls.enumerations, 1);
+  f.metadata.set('1.md', {frontmatter: {alias: 'another'}});
+  f.emit('changed', f.files.get('1.md'));
+  assert.ok(s.getSuggestions('another').some(r => r.kind === 'note'));
+  const old = f.files.get('1.md');
+  f.files.delete(old.path); old.extension = 'txt'; old.path = '1.txt'; f.files.set(old.path, old);
+  f.emit('rename', old, '1.md');
+  const repl = new TFile('same-count.md'); f.files.set(repl.path, repl); f.emit('create', repl);
+  assert.ok(!s.getSuggestions('another').some(r => r.kind === 'note'));
+  assert.deepEqual(indexSnapshot(s.notes()), indexSnapshot(f.searchableNotes(f.app, [])));
+  f.stop();
+});
+
+test('changing exclusions mid-batch restarts only the in-flight names, and ignored files stay out', async () => {
+  const f = await startupFixture(true);
+  f.app.metadataCache.isUserIgnored = path => path === '5.md';
+  f.ready();
+  runUntil(f, () => f.plugin.warmupState?.notesIdx === 500);
+  f.plugin.settings.searchExcludeFolders = ['0.md', '700.md'];
+  f.plugin.invalidateSearchCache();
+  finishWarmup(f);
+  assert.deepEqual(indexSnapshot(f.plugin.noteSearchCache.map.values()), indexSnapshot(f.searchableNotes(f.app, f.plugin.settings.searchExcludeFolders)));
+  f.stop();
+});
+
+test('a foreground search and subsequent updates take precedence over a still-running warmup', async () => {
+  const f = await startupFixture(true); f.ready();
+  runUntil(f, () => f.plugin.warmupState?.notesIdx === 500);
+  f.plugin.getSearchableNotes();
+  const cache = f.plugin.noteSearchCache;
+  f.metadata.set('0.md', {frontmatter: {aliases: ['newer']}});
+  f.emit('changed', f.files.get('0.md'));
+  finishWarmup(f);
+  assert.equal(f.plugin.noteSearchCache, cache);
+  assert.deepEqual(indexSnapshot(f.plugin.getSearchableNotes()), indexSnapshot(f.searchableNotes(f.app, [])));
+  f.stop();
+});
+
+test('search cancels a pending early Home, and a later startup event does not create a second bar', async () => {
+  const f = await startupFixture(true, 0);
+  f.files.delete('PalmWiki Home.base');
+  f.nav.nextElementSibling.children[0].emit('click');
+  f.nav.nextElementSibling.children[1].emit('click');
+  f.emit('ws:layout-change'); f.ready(); await settle();
+  assert.equal(f.calls.creates, 0); assert.deepEqual(f.calls.opens, []);
+  assert.equal(f.left.children.length, 2);
+  f.stop();
+});
+
+test('an empty resolved notification preserves a warmup in progress and its backlinks', async () => {
+  const f = await startupFixture(false, 2); f.ready();
+  f.app.metadataCache.resolvedLinks = { '0.md': {'1.md': 1}, '1.md': {} };
+  runUntil(f, () => f.plugin.warmupState?.ranker);
+  const ranker = f.plugin.warmupState.ranker;
+  const links = f.plugin.backlinks();
+  f.emit('resolved');
+  assert.equal(f.plugin.warmupState.ranker, ranker);
+  assert.equal(f.plugin.rankDirty, false); assert.equal(f.plugin.backlinks(), links);
+  f.stop();
+});
+
+test('a move through an excluded folder keeps the source count and reuses the index', async () => {
+  const f = await startupFixture(true, 2); f.ready();
+  f.plugin.settings.searchExcludeFolders = ['private'];
+  f.plugin.getSearchableNotes();
+  const cache = f.plugin.noteSearchCache;
+  const moved = f.files.get('1.md');
+  for (const path of ['private/1.md', '1.md']) {
+    const oldPath = moved.path;
+    f.files.delete(oldPath); moved.path = path; f.files.set(path, moved);
+    f.emit('rename', moved, oldPath);
+    assert.equal(cache.sourceCount, 2);
+    assert.equal(f.plugin.getSearchableNotes().length, path === '1.md' ? 2 : 1);
+    assert.equal(f.plugin.noteSearchCache, cache);
+  }
+  f.stop();
+});
+test('a later file selection cancels an early request, and a late header is not a startup measurement', async () => {
+  const f = await startupFixture(true, 2, true);
+  f.files.delete('PalmWiki Home.base');
+  await f.plugin.openHome();
+  f.emit('ws:file-open', f.files.get('1.md'));
+  f.ready(); f.attach(); f.plugin.syncBars();
+  assert.equal(f.calls.creates, 0);
+  assert.equal(f.plugin.startup.header, undefined);
+  f.stop();
+});
